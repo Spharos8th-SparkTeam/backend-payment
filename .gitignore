@@ -41,3 +41,5 @@ out/
 .env.*
 !.env.example
 payment-hom.local.yml
+!*.yml.example
+!*.yaml.example
