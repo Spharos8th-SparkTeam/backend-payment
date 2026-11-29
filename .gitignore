@@ -40,6 +40,6 @@ out/
 .env
 .env.*
 !.env.example
-payment-hom.local.yml
+payment-home.local.yml
 !*.yml.example
 !*.yaml.example
