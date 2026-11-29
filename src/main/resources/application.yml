@@ -6,5 +6,5 @@ spring:
   config:
     import:
       - optional:file:.env[.properties]
-      - optional:file:./payment-home.yml
+      - optional:file:./payment-home.local.yml
       - optional:configserver:${CONFIG_SERVER_URL:http://localhost:8888}
