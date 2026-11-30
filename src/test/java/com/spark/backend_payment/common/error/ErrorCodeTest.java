@@ -48,7 +48,7 @@ class ErrorCodeTest {
     @Test
     @DisplayName("정의된 ErrorCode 개수가 예상과 일치한다")
     void definedErrorCodeCount() {
-        assertThat(Arrays.asList(ErrorCode.values())).hasSize(10);
+        assertThat(Arrays.asList(ErrorCode.values())).hasSize(11);
     }
 
     private boolean isCodeInRange(int httpStatus, int code) {
@@ -59,6 +59,7 @@ class ErrorCodeTest {
             case 404 -> code >= 4400 && code <= 4499;
             case 405 -> code >= 4500 && code <= 4599;
             case 409 -> code >= 4900 && code <= 4999;
+            case 413 -> code >= 4130 && code <= 4139;
             case 415 -> code >= 9000 && code < 9100;
             case 429 -> code >= 9100;
             case 500 -> code >= 5000 && code <= 5099;

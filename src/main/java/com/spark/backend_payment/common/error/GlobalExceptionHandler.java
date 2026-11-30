@@ -18,6 +18,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
@@ -52,7 +53,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("요청 본문 검증 실패. fieldErrorCount={}", ex.getBindingResult().getErrorCount());
-        return buildErrorResponseObject(ErrorCode.INVALID_INPUT_VALUE, headers);
+        return buildErrorResponseObject(ErrorCode.INVALID_INPUT_VALUE, headers, status);
     }
 
     @Override
@@ -61,8 +62,13 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
-        log.warn("핸들러 메서드 검증 실패. message={}", ex.getMessage());
-        return buildErrorResponseObject(ErrorCode.INVALID_INPUT_VALUE, headers);
+        if (ex.isForReturnValue()) {
+            log.error("컨트롤러 반환값 검증 실패");
+            return buildErrorResponseObject(ErrorCode.INTERNAL_SERVER_ERROR, headers, status);
+        }
+
+        log.warn("핸들러 메서드 입력값 검증 실패");
+        return buildErrorResponseObject(ErrorCode.INVALID_INPUT_VALUE, headers, status);
     }
 
     @Override
@@ -72,7 +78,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("요청 본문 JSON 파싱 실패");
-        return buildErrorResponseObject(ErrorCode.BUSINESS_BAD_JSON, headers);
+        return buildErrorResponseObject(ErrorCode.BUSINESS_BAD_JSON, headers, status);
     }
 
     @Override
@@ -82,7 +88,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("필수 요청 파라미터 누락. parameter={}", ex.getParameterName());
-        return buildErrorResponseObject(ErrorCode.BUSINESS_MALFORMED_DATA, headers);
+        return buildErrorResponseObject(ErrorCode.BUSINESS_MALFORMED_DATA, headers, status);
     }
 
     @Override
@@ -91,8 +97,13 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
+        if (status.is5xxServerError()) {
+            log.error("경로 변수 선언 오류. variable={}", ex.getVariableName());
+            return buildErrorResponseObject(ErrorCode.INTERNAL_SERVER_ERROR, headers, status);
+        }
+
         log.warn("필수 경로 변수 누락. variable={}", ex.getVariableName());
-        return buildErrorResponseObject(ErrorCode.MISSING_PATH_VARIABLE, headers);
+        return buildErrorResponseObject(ErrorCode.MISSING_PATH_VARIABLE, headers, status);
     }
 
     @Override
@@ -102,7 +113,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("요청 값 타입 불일치. property={}", ex.getPropertyName());
-        return buildErrorResponseObject(ErrorCode.INVALID_REQUEST, headers);
+        return buildErrorResponseObject(ErrorCode.INVALID_REQUEST, headers, status);
     }
 
     @Override
@@ -112,7 +123,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("요청 바인딩 필수 값 누락. message={}", ex.getMessage());
-        return buildErrorResponseObject(ErrorCode.BUSINESS_MALFORMED_DATA, headers);
+        return buildErrorResponseObject(ErrorCode.BUSINESS_MALFORMED_DATA, headers, status);
     }
 
     @Override
@@ -122,7 +133,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("지원하지 않는 HTTP 메서드. method={}", ex.getMethod());
-        return buildErrorResponseObject(ErrorCode.METHOD_NOT_ALLOWED, headers);
+        return buildErrorResponseObject(ErrorCode.METHOD_NOT_ALLOWED, headers, status);
     }
 
     @Override
@@ -132,7 +143,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("지원하지 않는 Content-Type. contentType={}", ex.getContentType());
-        return buildErrorResponseObject(ErrorCode.UNSUPPORTED_MEDIA_TYPE, headers);
+        return buildErrorResponseObject(ErrorCode.UNSUPPORTED_MEDIA_TYPE, headers, status);
     }
 
     @Override
@@ -142,7 +153,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("존재하지 않는 API 경로. method={}, url={}", ex.getHttpMethod(), ex.getRequestURL());
-        return buildErrorResponseObject(ErrorCode.NOT_FOUND, headers);
+        return buildErrorResponseObject(ErrorCode.NOT_FOUND, headers, status);
     }
 
     @Override
@@ -152,7 +163,17 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpStatusCode status,
             WebRequest request) {
         log.warn("존재하지 않는 리소스. resource={}", ex.getResourcePath());
-        return buildErrorResponseObject(ErrorCode.NOT_FOUND, headers);
+        return buildErrorResponseObject(ErrorCode.NOT_FOUND, headers, status);
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleMaxUploadSizeExceededException(
+            MaxUploadSizeExceededException ex,
+            HttpHeaders headers,
+            HttpStatusCode status,
+            WebRequest request) {
+        log.warn("업로드 용량 제한 초과. maxUploadSize={}", ex.getMaxUploadSize());
+        return buildErrorResponseObject(ErrorCode.PAYLOAD_TOO_LARGE, headers, status);
     }
 
     @Override
@@ -164,7 +185,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             WebRequest request) {
         if (ex instanceof BindException bindException) {
             log.warn("요청 바인딩 실패. fieldErrorCount={}", bindException.getBindingResult().getErrorCount());
-            return buildErrorResponseObject(ErrorCode.INVALID_INPUT_VALUE, headers);
+            return buildErrorResponseObject(ErrorCode.INVALID_INPUT_VALUE, headers, status);
         }
 
         if (body instanceof ErrorResponseDTO) {
@@ -173,7 +194,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
         log.warn("Spring MVC 예외 처리. type={}, status={}", ex.getClass().getSimpleName(), status.value());
         ErrorCode errorCode = resolveFallbackErrorCode(status);
-        return buildErrorResponseObject(errorCode, headers);
+        return buildErrorResponseObject(errorCode, headers, status);
     }
 
     private ErrorCode resolveFallbackErrorCode(HttpStatusCode status) {
@@ -181,24 +202,24 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             case 400 -> ErrorCode.INVALID_REQUEST;
             case 404 -> ErrorCode.NOT_FOUND;
             case 405 -> ErrorCode.METHOD_NOT_ALLOWED;
+            case 413 -> ErrorCode.PAYLOAD_TOO_LARGE;
             case 415 -> ErrorCode.UNSUPPORTED_MEDIA_TYPE;
-            default -> ErrorCode.INTERNAL_SERVER_ERROR;
+            default -> status.is4xxClientError()
+                    ? ErrorCode.INVALID_REQUEST
+                    : ErrorCode.INTERNAL_SERVER_ERROR;
         };
     }
 
     private ResponseEntity<ErrorResponseDTO> buildErrorResponse(ErrorCode errorCode) {
-        return ResponseEntity.status(errorCode.getHttpStatus()).body(toErrorResponse(errorCode));
+        return ResponseEntity.status(errorCode.getHttpStatus()).body(toErrorResponse(errorCode, errorCode.getHttpStatus()));
     }
 
-    private ResponseEntity<Object> buildErrorResponseObject(ErrorCode errorCode, HttpHeaders headers) {
-        return ResponseEntity.status(errorCode.getHttpStatus()).headers(headers).body(toErrorResponse(errorCode));
+    private ResponseEntity<Object> buildErrorResponseObject(
+            ErrorCode errorCode, HttpHeaders headers, HttpStatusCode status) {
+        return ResponseEntity.status(status).headers(headers).body(toErrorResponse(errorCode, status.value()));
     }
 
-    private ErrorResponseDTO toErrorResponse(ErrorCode errorCode) {
-        return new ErrorResponseDTO(
-                LocalDateTime.now(),
-                errorCode.getHttpStatus(),
-                errorCode.getCode(),
-                errorCode.getMessage());
+    private ErrorResponseDTO toErrorResponse(ErrorCode errorCode, int status) {
+        return new ErrorResponseDTO(LocalDateTime.now(), status, errorCode.getCode(), errorCode.getMessage());
     }
 }

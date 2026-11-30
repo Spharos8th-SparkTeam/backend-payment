@@ -27,6 +27,9 @@ public enum ErrorCode {
     // HTTP 409 Conflict (4900~4999)
     // 결제 상태 충돌 등 도메인 코드는 비즈니스 로직 구현 시 추가한다.
 
+    // HTTP 413 Content Too Large (4130~4139)
+    PAYLOAD_TOO_LARGE(413, 4130, "업로드 용량 제한을 초과했습니다."),
+
     // HTTP 415 Unsupported Media Type (9000~)
     UNSUPPORTED_MEDIA_TYPE(415, 9000, "지원하지 않는 Content-Type입니다."),
 

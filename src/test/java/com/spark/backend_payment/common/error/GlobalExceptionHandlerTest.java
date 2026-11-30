@@ -176,4 +176,17 @@ class GlobalExceptionHandlerTest {
                 .andExpect(jsonPath("$.stackTrace").doesNotExist())
                 .andExpect(jsonPath("$.exception").doesNotExist());
     }
+
+    @Test
+    @DisplayName("경로 변수 선언 불일치 시 HTTP 500과 INTERNAL_SERVER_ERROR를 반환한다")
+    void pathVariableDeclarationMismatchReturnsInternalServerError() throws Exception {
+        ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
+
+        mockMvc.perform(get("/test/common/path-variable-mismatch/123"))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.status").value(errorCode.getHttpStatus()))
+                .andExpect(jsonPath("$.code").value(errorCode.getCode()))
+                .andExpect(jsonPath("$.message").value(errorCode.getMessage()))
+                .andExpect(jsonPath("$.timestamp").value(matchesPattern(TIMESTAMP_PATTERN)));
+    }
 }

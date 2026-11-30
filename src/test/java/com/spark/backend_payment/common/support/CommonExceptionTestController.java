@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -67,6 +68,12 @@ public class CommonExceptionTestController {
     @GetMapping("/unexpected")
     public ApiResponse<Void> unexpected() {
         throw new IllegalStateException("DB connection failed: password=secret-value");
+    }
+
+    // 경로 템플릿 변수명과 @PathVariable 이름이 달라 선언 오류(500)를 유도한다.
+    @GetMapping("/path-variable-mismatch/{id}")
+    public ApiResponse<String> pathVariableMismatch(@PathVariable("paymentId") String paymentId) {
+        return ApiResponse.success(paymentId);
     }
 
     public record ValidationRequest(@NotBlank String name) {}
