@@ -1,0 +1,54 @@
+package com.spark.backend_payment.common.error;
+
+import lombok.Getter;
+
+@Getter
+public enum ErrorCode {
+
+    // HTTP 400 Bad Request (4000~4099)
+    INVALID_INPUT_VALUE(400, 4000, "입력값이 올바르지 않습니다."),
+    BUSINESS_BAD_JSON(400, 4001, "JSON 형식 오류입니다."),
+    BUSINESS_MALFORMED_DATA(400, 4002, "필수 요청 항목이 누락되었습니다."),
+    INVALID_REQUEST(400, 4003, "잘못된 파라미터입니다."),
+    MISSING_PATH_VARIABLE(400, 4004, "필수 경로 변수가 누락되었습니다."),
+
+    // HTTP 401 Unauthorized (4100~4199)
+    // 인증 관련 코드는 Security 연동 시 추가한다.
+
+    // HTTP 403 Forbidden (4300~4399)
+    // 인가 관련 코드는 Security 연동 시 추가한다.
+
+    // HTTP 404 Not Found (4400~4499)
+    NOT_FOUND(404, 4400, "요청한 리소스를 찾을 수 없습니다."),
+
+    // HTTP 405 Method Not Allowed (4500~4599)
+    METHOD_NOT_ALLOWED(405, 4500, "지원하지 않는 HTTP 메서드입니다."),
+
+    // HTTP 409 Conflict (4900~4999)
+    // 결제 상태 충돌 등 도메인 코드는 비즈니스 로직 구현 시 추가한다.
+
+    // HTTP 413 Content Too Large (4130~4139)
+    PAYLOAD_TOO_LARGE(413, 4130, "업로드 용량 제한을 초과했습니다."),
+
+    // HTTP 415 Unsupported Media Type (9000~)
+    UNSUPPORTED_MEDIA_TYPE(415, 9000, "지원하지 않는 Content-Type입니다."),
+
+    // HTTP 429 Too Many Requests (9100~)
+    // 요청 제한 관련 코드는 필요 시 추가한다.
+
+    // HTTP 500 Internal Server Error (5000~)
+    INTERNAL_SERVER_ERROR(500, 5000, "서버 내부 오류입니다."),
+
+    // HTTP 502 Bad Gateway (5200~)
+    BAD_GATEWAY(502, 5200, "외부 서비스(PG)와 연결이 끊겼습니다.");
+
+    private final int httpStatus;
+    private final int code;
+    private final String message;
+
+    ErrorCode(int httpStatus, int code, String message) {
+        this.httpStatus = httpStatus;
+        this.code = code;
+        this.message = message;
+    }
+}
