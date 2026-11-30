@@ -1,0 +1,73 @@
+package com.spark.backend_payment.common.support;
+
+import com.spark.backend_payment.common.error.BusinessException;
+import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.common.response.ApiResponse;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import java.util.Map;
+import java.util.UUID;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * 공통 응답·예외 처리 검증용 테스트 전용 컨트롤러.
+ * src/test 에서만 사용하며 운영 코드에 포함하지 않는다.
+ */
+@RestController
+@RequestMapping("/test/common")
+public class CommonExceptionTestController {
+
+    @GetMapping("/success")
+    public ApiResponse<Map<String, String>> success() {
+        return ApiResponse.success(Map.of("result", "ok"));
+    }
+
+    @GetMapping("/business-exception")
+    public ApiResponse<Void> businessException() {
+        throw new BusinessException(ErrorCode.NOT_FOUND);
+    }
+
+    @PostMapping(value = "/validation", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ApiResponse<Void> validation(@Valid @RequestBody ValidationRequest request) {
+        return ApiResponse.success();
+    }
+
+    @GetMapping("/type-mismatch")
+    public ApiResponse<UUID> typeMismatch(@RequestParam UUID id) {
+        return ApiResponse.success(id);
+    }
+
+    @PostMapping(value = "/json", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ApiResponse<ValidationRequest> json(@RequestBody ValidationRequest request) {
+        return ApiResponse.success(request);
+    }
+
+    @GetMapping("/required-param")
+    public ApiResponse<String> requiredParam(@RequestParam String name) {
+        return ApiResponse.success(name);
+    }
+
+    @GetMapping("/required-header")
+    public ApiResponse<String> requiredHeader(@RequestHeader("X-Request-Id") String requestId) {
+        return ApiResponse.success(requestId);
+    }
+
+    @GetMapping("/method-get-only")
+    public ApiResponse<Void> methodGetOnly() {
+        return ApiResponse.success();
+    }
+
+    @GetMapping("/unexpected")
+    public ApiResponse<Void> unexpected() {
+        throw new IllegalStateException("DB connection failed: password=secret-value");
+    }
+
+    public record ValidationRequest(@NotBlank String name) {}
+}
