@@ -30,7 +30,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ErrorResponseDTO> handleBusinessException(BusinessException ex) {
         ErrorCode errorCode = ex.getErrorCode();
-        log.warn("비즈니스 예외. code={}, message={}", errorCode.getCode(), ex.getMessage());
+        log.warn("비즈니스 예외. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            errorCode.getCode(),
+            errorCode.getHttpStatus());
         return buildErrorResponse(errorCode);
     }
 
@@ -42,8 +45,14 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponseDTO> handleUnexpectedException(Exception ex) {
-        log.error("예상하지 못한 서버 내부 오류", ex);
-        return buildErrorResponse(ErrorCode.INTERNAL_SERVER_ERROR);
+        ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
+
+        log.error("예상하지 못한 서버 내부 오류. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            errorCode.getCode(),
+            errorCode.getHttpStatus());
+
+        return buildErrorResponse(errorCode);
     }
 
     @Override
@@ -122,7 +131,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
-        log.warn("요청 바인딩 필수 값 누락. message={}", ex.getMessage());
+        log.warn("요청 바인딩 필수 값 누락. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            ErrorCode.BUSINESS_MALFORMED_DATA.getCode(),
+            status.value());
         return buildErrorResponseObject(ErrorCode.BUSINESS_MALFORMED_DATA, headers, status);
     }
 
@@ -132,7 +144,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
-        log.warn("지원하지 않는 HTTP 메서드. method={}", ex.getMethod());
+        log.warn("지원하지 않는 HTTP 메서드. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            ErrorCode.METHOD_NOT_ALLOWED.getCode(),
+            status.value());
         return buildErrorResponseObject(ErrorCode.METHOD_NOT_ALLOWED, headers, status);
     }
 
@@ -142,7 +157,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
-        log.warn("지원하지 않는 Content-Type. contentType={}", ex.getContentType());
+        log.warn("지원하지 않는 Content-Type. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            ErrorCode.UNSUPPORTED_MEDIA_TYPE.getCode(),
+            status.value());
         return buildErrorResponseObject(ErrorCode.UNSUPPORTED_MEDIA_TYPE, headers, status);
     }
 
@@ -152,7 +170,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
-        log.warn("존재하지 않는 API 경로. method={}, url={}", ex.getHttpMethod(), ex.getRequestURL());
+        log.warn("존재하지 않는 API 경로. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            ErrorCode.NOT_FOUND.getCode(),
+            status.value());
         return buildErrorResponseObject(ErrorCode.NOT_FOUND, headers, status);
     }
 
@@ -162,7 +183,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             HttpHeaders headers,
             HttpStatusCode status,
             WebRequest request) {
-        log.warn("존재하지 않는 리소스. resource={}", ex.getResourcePath());
+        log.warn("존재하지 않는 리소스. type={}, code={}, status={}",
+            ex.getClass().getSimpleName(),
+            ErrorCode.NOT_FOUND.getCode(),
+            status.value());
         return buildErrorResponseObject(ErrorCode.NOT_FOUND, headers, status);
     }
 
