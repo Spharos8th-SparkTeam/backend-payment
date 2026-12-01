@@ -43,3 +43,6 @@ out/
 payment-home.local.yml
 !*.yml.example
 !*.yaml.example
+
+# Cursor Rules
+.cursor/rules/
