@@ -126,10 +126,11 @@ public class Payment {
 		requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
 		requireNonNull(source, "변경 주체");
 
+		// 이미 연결된 의도의 재전달은 이후 상태(SUCCEEDED 등)와 무관하게 전이 검사 없이 무시
+		if (providerIntentId.equals(this.providerIntentId)) {
+			return Optional.empty();
+		}
 		if (status == PaymentStatus.PROCESSING) {
-			if (providerIntentId.equals(this.providerIntentId)) {
-				return Optional.empty();
-			}
 			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 의도가 연결된 결제입니다.");
 		}
 

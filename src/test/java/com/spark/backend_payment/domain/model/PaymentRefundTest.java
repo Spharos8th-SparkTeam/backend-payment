@@ -154,15 +154,26 @@ class PaymentRefundTest {
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
 	}
 
-	@ParameterizedTest
-	@EnumSource(value = RefundStatus.class, names = {"SUCCEEDED", "FAILED"})
-	@DisplayName("종료된 환불은 PROCESSING으로 전이할 수 없다")
-	void cannotMarkProcessingFromTerminal(RefundStatus from) {
-		PaymentRefund refund = refundIn(from);
+	@Test
+	@DisplayName("FAILED 환불은 PROCESSING으로 전이할 수 없다")
+	void cannotMarkProcessingFromFailed() {
+		PaymentRefund refund = refundIn(RefundStatus.FAILED);
 
 		assertThatThrownBy(refund::markProcessing)
 				.isInstanceOf(InvalidRefundStateTransitionException.class);
-		assertThat(refund.getStatus()).isEqualTo(from);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.FAILED);
+	}
+
+	@Test
+	@DisplayName("성공 이후 처리 중 알림이 재전달되면 무시하고 SUCCEEDED와 환불 정보를 유지한다")
+	void ignoresDuplicateMarkProcessingAfterSuccess() {
+		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
+
+		refund.markProcessing();
+
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
+		assertThat(refund.getCompletedAt()).isEqualTo(NOW);
 	}
 
 	@Test

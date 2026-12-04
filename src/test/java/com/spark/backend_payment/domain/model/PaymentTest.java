@@ -181,6 +181,59 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("승인 이후 같은 PG 결제 의도가 재전달되면 이력 없이 무시하고 SUCCEEDED와 최초 승인 시각을 유지한다")
+	void ignoresDuplicateMarkProcessingAfterSuccess() {
+		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);
+
+		Optional<PaymentStatusChange> change =
+				payment.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM);
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(payment.getApprovedAt()).isEqualTo(NOW);
+		assertThat(payment.getProviderIntentId()).isEqualTo(INTENT_ID);
+		assertThat(payment.getProviderChargeId()).isEqualTo(CHARGE_ID);
+	}
+
+	@Test
+	@DisplayName("환불 이후 같은 PG 결제 의도가 재전달되면 이력 없이 무시하고 REFUNDED를 유지한다")
+	void ignoresDuplicateMarkProcessingAfterRefund() {
+		Payment payment = paymentIn(PaymentStatus.REFUNDED);
+
+		Optional<PaymentStatusChange> change =
+				payment.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM);
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+		assertThat(payment.getApprovedAt()).isEqualTo(NOW);
+	}
+
+	@Test
+	@DisplayName("의도 연결 후 실패·취소된 결제에 같은 PG 결제 의도가 재전달되면 이력 없이 무시한다")
+	void ignoresDuplicateMarkProcessingAfterFailureOrCancel() {
+		Payment failed = paymentIn(PaymentStatus.PROCESSING);
+		failed.fail("card_declined", "카드 거절", PaymentChangeSource.WEBHOOK, NOW);
+		Payment canceled = paymentIn(PaymentStatus.PROCESSING);
+		canceled.cancel("사용자 취소", PaymentChangeSource.USER, NOW);
+
+		assertThat(failed.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM)).isEmpty();
+		assertThat(failed.getStatus()).isEqualTo(PaymentStatus.FAILED);
+		assertThat(canceled.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM)).isEmpty();
+		assertThat(canceled.getStatus()).isEqualTo(PaymentStatus.CANCELED);
+	}
+
+	@Test
+	@DisplayName("승인 이후 다른 PG 결제 의도가 전달되면 상태와 연결 정보를 바꾸지 않고 거절한다")
+	void rejectsMarkProcessingWithDifferentIntentAfterSuccess() {
+		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);
+
+		assertThatThrownBy(() -> payment.markProcessing("pi_other", PaymentChangeSource.SYSTEM))
+				.isInstanceOf(InvalidPaymentStateTransitionException.class);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(payment.getProviderIntentId()).isEqualTo(INTENT_ID);
+	}
+
+	@Test
 	@DisplayName("다른 PG 결제 의도로 PROCESSING을 다시 요청하면 충돌로 거절한다")
 	void rejectsMarkProcessingWithDifferentIntent() {
 		Payment payment = paymentIn(PaymentStatus.PROCESSING);

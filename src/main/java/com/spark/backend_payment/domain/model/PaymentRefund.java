@@ -52,7 +52,8 @@ public class PaymentRefund {
 	}
 
 	public void markProcessing() {
-		if (status == RefundStatus.PROCESSING) {
+		// SUCCEEDED는 반드시 PROCESSING을 거친 상태이므로 처리 중 알림 재전달로 보고 무시
+		if (status == RefundStatus.PROCESSING || status == RefundStatus.SUCCEEDED) {
 			return;
 		}
 		assertCanTransitionTo(RefundStatus.PROCESSING);
