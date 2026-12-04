@@ -54,6 +54,12 @@ class PaymentStatusTest {
 		assertThat(SUCCEEDED.canTransitionTo(REFUNDED)).isTrue();
 	}
 
+	@Test
+	@DisplayName("REFUNDED에서 SUCCEEDED로 되돌릴 수 없다")
+	void cannotRevertRefundedToSucceeded() {
+		assertThat(REFUNDED.canTransitionTo(SUCCEEDED)).isFalse();
+	}
+
 	@ParameterizedTest
 	@EnumSource(value = PaymentStatus.class, names = {"FAILED", "CANCELED", "REFUNDED"})
 	@DisplayName("FAILED, CANCELED, REFUNDED는 종료 상태다")

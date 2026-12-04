@@ -6,6 +6,7 @@ import com.spark.backend_payment.domain.exception.InvalidPaymentValueException;
 import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
 import com.spark.backend_payment.domain.exception.RefundNotAllowedException;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -138,23 +139,26 @@ public class Payment {
 	}
 
 	public Optional<PaymentStatusChange> succeed(
-			String providerChargeId, Money providerAmount, PaymentChangeSource source, Instant now) {
+			String providerChargeId,
+			BigDecimal providerAmount,
+			String providerCurrencyCode,
+			PaymentChangeSource source,
+			Instant now) {
 		requireText(providerChargeId, MAX_PROVIDER_ID_LENGTH, "PG 결제 승인 식별자");
-		requireNonNull(providerAmount, "PG 결제 금액");
 		requireNonNull(source, "변경 주체");
 		requireNonNull(now, "처리 시각");
 
-		if (status == PaymentStatus.SUCCEEDED) {
-			if (providerChargeId.equals(this.providerChargeId) && amount.equals(providerAmount)) {
-				return Optional.empty();
+		// 환불 이후에도 같은 승인 결과가 다시 전달될 수 있어 REFUNDED도 재전달로 판단
+		if (status == PaymentStatus.SUCCEEDED || status == PaymentStatus.REFUNDED) {
+			if (!providerChargeId.equals(this.providerChargeId)) {
+				throw new InvalidPaymentStateTransitionException("이미 다른 PG 승인 정보로 처리된 결제입니다.");
 			}
-			throw new InvalidPaymentStateTransitionException("이미 다른 PG 승인 정보로 성공 처리된 결제입니다.");
+			assertProviderAmountMatches(providerAmount, providerCurrencyCode);
+			return Optional.empty();
 		}
 		assertCanTransitionTo(PaymentStatus.SUCCEEDED);
 		// PG가 보고한 금액·통화가 다르면 상태를 바꾸지 않음
-		if (!amount.equals(providerAmount)) {
-			throw new PaymentAmountMismatchException("PG 결제 금액이 요청 금액과 일치하지 않습니다.");
-		}
+		assertProviderAmountMatches(providerAmount, providerCurrencyCode);
 
 		PaymentStatusChange statusChange = changeStatus(PaymentStatus.SUCCEEDED, source, null);
 		this.providerChargeId = providerChargeId;
@@ -239,6 +243,12 @@ public class Payment {
 		return status.blocksNewAttempt();
 	}
 
+	private void assertProviderAmountMatches(BigDecimal providerAmount, String providerCurrencyCode) {
+		if (!amount.matchesProvider(providerAmount, providerCurrencyCode)) {
+			throw new PaymentAmountMismatchException("PG 결제 금액 또는 통화가 요청 정보와 일치하지 않습니다.");
+		}
+	}
+
 	private void assertCanTransitionTo(PaymentStatus target) {
 		if (!status.canTransitionTo(target)) {
 			throw new InvalidPaymentStateTransitionException(
@@ -264,7 +274,8 @@ public class Payment {
 		if (value == null || value.isBlank()) {
 			throw new InvalidPaymentValueException(name + "은(는) 필수입니다.");
 		}
-		if (value.length() > maxLength) {
+		// DB(utf8mb4)는 UTF-16 길이가 아닌 문자(코드포인트) 수로 제한하므로 같은 기준으로 검증
+		if (value.codePointCount(0, value.length()) > maxLength) {
 			throw new InvalidPaymentValueException(name + "은(는) " + maxLength + "자를 초과할 수 없습니다.");
 		}
 	}

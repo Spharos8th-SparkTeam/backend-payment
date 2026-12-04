@@ -3,6 +3,7 @@ package com.spark.backend_payment.domain.model;
 import com.spark.backend_payment.domain.exception.InvalidRefundStateTransitionException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
 import com.spark.backend_payment.domain.exception.RefundNotAllowedException;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -58,22 +59,24 @@ public class PaymentRefund {
 		status = RefundStatus.PROCESSING;
 	}
 
-	public void succeed(String providerRefundId, Money providerAmount, Instant now) {
+	public void succeed(
+			String providerRefundId,
+			BigDecimal providerAmount,
+			String providerCurrencyCode,
+			Instant now) {
 		Payment.requireText(providerRefundId, MAX_PROVIDER_ID_LENGTH, "PG 환불 식별자");
-		Payment.requireNonNull(providerAmount, "PG 환불 금액");
 		Payment.requireNonNull(now, "처리 시각");
 
 		if (status == RefundStatus.SUCCEEDED) {
-			if (providerRefundId.equals(this.providerRefundId) && amount.equals(providerAmount)) {
-				return;
+			if (!providerRefundId.equals(this.providerRefundId)) {
+				throw new InvalidRefundStateTransitionException("이미 다른 PG 환불 정보로 성공 처리된 환불입니다.");
 			}
-			throw new InvalidRefundStateTransitionException("이미 다른 PG 환불 정보로 성공 처리된 환불입니다.");
+			assertProviderAmountMatches(providerAmount, providerCurrencyCode);
+			return;
 		}
 		assertCanTransitionTo(RefundStatus.SUCCEEDED);
 		// PG가 보고한 금액·통화가 다르면 상태를 바꾸지 않음
-		if (!amount.equals(providerAmount)) {
-			throw new PaymentAmountMismatchException("PG 환불 금액이 요청 금액과 일치하지 않습니다.");
-		}
+		assertProviderAmountMatches(providerAmount, providerCurrencyCode);
 
 		status = RefundStatus.SUCCEEDED;
 		this.providerRefundId = providerRefundId;
@@ -94,6 +97,12 @@ public class PaymentRefund {
 
 	public boolean blocksNewRefund() {
 		return status.blocksNewRefund();
+	}
+
+	private void assertProviderAmountMatches(BigDecimal providerAmount, String providerCurrencyCode) {
+		if (!amount.matchesProvider(providerAmount, providerCurrencyCode)) {
+			throw new PaymentAmountMismatchException("PG 환불 금액 또는 통화가 요청 정보와 일치하지 않습니다.");
+		}
 	}
 
 	private void assertCanTransitionTo(RefundStatus target) {

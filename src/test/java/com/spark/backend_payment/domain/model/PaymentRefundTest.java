@@ -17,6 +17,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PaymentRefundTest {
 
@@ -59,8 +60,13 @@ class PaymentRefundTest {
 	private static Payment succeededPayment() {
 		Payment payment = newPayment();
 		payment.markProcessing("pi_test_1", PaymentChangeSource.SYSTEM);
-		payment.succeed("ch_test_1", AMOUNT, PaymentChangeSource.WEBHOOK, NOW);
+		payment.succeed("ch_test_1", AMOUNT.getAmount(), "USD", PaymentChangeSource.WEBHOOK, NOW);
 		return payment;
+	}
+
+	private static void succeedWith(
+			PaymentRefund refund, String refundId, BigDecimal providerAmount, String currency) {
+		refund.succeed(refundId, providerAmount, currency, NOW);
 	}
 
 	private static PaymentRefund newRefund() {
@@ -74,7 +80,7 @@ class PaymentRefundTest {
 			case PROCESSING -> refund.markProcessing();
 			case SUCCEEDED -> {
 				refund.markProcessing();
-				refund.succeed(PROVIDER_REFUND_ID, AMOUNT, NOW);
+				succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), "USD");
 			}
 			case FAILED -> refund.fail("PG 거절");
 		}
@@ -164,7 +170,7 @@ class PaymentRefundTest {
 	void succeedsWhenAmountMatches() {
 		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
 
-		refund.succeed(PROVIDER_REFUND_ID, AMOUNT, NOW);
+		succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), "USD");
 
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
 		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
@@ -176,7 +182,8 @@ class PaymentRefundTest {
 	void cannotSucceedFromReady() {
 		PaymentRefund refund = newRefund();
 
-		assertThatThrownBy(() -> refund.succeed(PROVIDER_REFUND_ID, AMOUNT, NOW))
+		assertThatThrownBy(
+						() -> succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), "USD"))
 				.isInstanceOf(InvalidRefundStateTransitionException.class);
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.READY);
 	}
@@ -186,7 +193,22 @@ class PaymentRefundTest {
 	void rejectsSuccessWhenProviderAmountDiffers() {
 		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
 
-		assertThatThrownBy(() -> refund.succeed(PROVIDER_REFUND_ID, usd("10.00"), NOW))
+		assertThatThrownBy(
+						() -> succeedWith(refund, PROVIDER_REFUND_ID, new BigDecimal("10.00"), "USD"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
+		assertThat(refund.getProviderRefundId()).isNull();
+		assertThat(refund.getCompletedAt()).isNull();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"EUR", "KRW", "", " "})
+	@DisplayName("PG 환불 통화가 USD가 아니면 상태를 바꾸지 않고 거절한다")
+	void rejectsSuccessWhenProviderCurrencyDiffers(String currency) {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+
+		assertThatThrownBy(
+						() -> succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), currency))
 				.isInstanceOf(PaymentAmountMismatchException.class);
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
 		assertThat(refund.getProviderRefundId()).isNull();
@@ -194,15 +216,46 @@ class PaymentRefundTest {
 	}
 
 	@Test
+	@DisplayName("PG 환불 통화나 금액이 null이면 불일치로 거절한다")
+	void rejectsSuccessWhenProviderValuesAreNull() {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+
+		assertThatThrownBy(
+						() -> succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), null))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThatThrownBy(() -> succeedWith(refund, PROVIDER_REFUND_ID, null, "USD"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"usd", "USD"})
+	@DisplayName("PG 환불 통화 코드는 대소문자를 구분하지 않는다")
+	void acceptsProviderCurrencyRegardlessOfCase(String currency) {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+
+		succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), currency);
+
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
+	}
+
+	@Test
 	@DisplayName("같은 환불 정보를 다시 반영하면 무시하고 다른 정보면 충돌로 거절한다")
 	void handlesDuplicateSuccess() {
 		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
 
-		refund.succeed(PROVIDER_REFUND_ID, AMOUNT, NOW.plusSeconds(60));
+		refund.succeed(PROVIDER_REFUND_ID, AMOUNT.getAmount(), "USD", NOW.plusSeconds(60));
 
 		assertThat(refund.getCompletedAt()).isEqualTo(NOW);
-		assertThatThrownBy(() -> refund.succeed("re_other", AMOUNT, NOW))
+		assertThatThrownBy(() -> succeedWith(refund, "re_other", AMOUNT.getAmount(), "USD"))
 				.isInstanceOf(InvalidRefundStateTransitionException.class);
+		assertThatThrownBy(
+						() -> succeedWith(refund, PROVIDER_REFUND_ID, new BigDecimal("10.00"), "USD"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThatThrownBy(
+						() -> succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), "EUR"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
 		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
 	}
 

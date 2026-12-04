@@ -67,6 +67,35 @@ class MoneyTest {
 		assertThat(first).hasSameHashCodeAs(second);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = {"USD", "usd", "Usd"})
+	@DisplayName("PG 원본 금액과 통화가 같으면 대소문자·scale과 무관하게 일치한다")
+	void matchesProviderValues(String currency) {
+		Money money = usd("25.00");
+
+		assertThat(money.matchesProvider(new BigDecimal("25"), currency)).isTrue();
+		assertThat(money.matchesProvider(new BigDecimal("25.000"), currency)).isTrue();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"EUR", "KRW", "US", "USDD", "", " ", " USD"})
+	@DisplayName("PG 통화가 USD가 아니면 일치하지 않는다")
+	void doesNotMatchProviderWithDifferentCurrency(String currency) {
+		assertThat(usd("25.00").matchesProvider(new BigDecimal("25.00"), currency)).isFalse();
+	}
+
+	@Test
+	@DisplayName("PG 금액이 다르거나 값이 null이면 일치하지 않고 예외도 던지지 않는다")
+	void doesNotMatchProviderWithDifferentOrNullValues() {
+		Money money = usd("25.00");
+
+		assertThat(money.matchesProvider(new BigDecimal("24.99"), "USD")).isFalse();
+		assertThat(money.matchesProvider(new BigDecimal("-25.00"), "USD")).isFalse();
+		assertThat(money.matchesProvider(new BigDecimal("25.001"), "USD")).isFalse();
+		assertThat(money.matchesProvider(null, "USD")).isFalse();
+		assertThat(money.matchesProvider(new BigDecimal("25.00"), null)).isFalse();
+	}
+
 	@Test
 	@DisplayName("값이 다르면 다른 금액이다")
 	void treatsDifferentValueAsNotEqual() {

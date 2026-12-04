@@ -17,6 +17,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PaymentTest {
 
@@ -52,6 +53,12 @@ class PaymentTest {
 				PaymentChangeSource.USER);
 	}
 
+	private static Optional<PaymentStatusChange> succeedWith(
+			Payment payment, String chargeId, BigDecimal providerAmount, String currency) {
+		return payment.succeed(
+				chargeId, providerAmount, currency, PaymentChangeSource.WEBHOOK, NOW);
+	}
+
 	private static Payment newPayment() {
 		return createWith(TRADE_UUID, "상품", "PURCHASE_TERMS", IDEMPOTENCY_KEY).payment();
 	}
@@ -63,13 +70,13 @@ class PaymentTest {
 			case PROCESSING -> payment.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM);
 			case SUCCEEDED -> {
 				payment.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM);
-				payment.succeed(CHARGE_ID, AMOUNT, PaymentChangeSource.WEBHOOK, NOW);
+				payment.succeed(CHARGE_ID, AMOUNT.getAmount(), "USD", PaymentChangeSource.WEBHOOK, NOW);
 			}
 			case FAILED -> payment.fail("card_declined", "카드 거절", PaymentChangeSource.WEBHOOK, NOW);
 			case CANCELED -> payment.cancel("사용자 취소", PaymentChangeSource.USER, NOW);
 			case REFUNDED -> {
 				payment.markProcessing(INTENT_ID, PaymentChangeSource.SYSTEM);
-				payment.succeed(CHARGE_ID, AMOUNT, PaymentChangeSource.WEBHOOK, NOW);
+				payment.succeed(CHARGE_ID, AMOUNT.getAmount(), "USD", PaymentChangeSource.WEBHOOK, NOW);
 				payment.refund(AMOUNT, "단순 변심", PaymentChangeSource.ADMIN);
 			}
 		}
@@ -106,6 +113,39 @@ class PaymentTest {
 		assertThatThrownBy(() -> createWith(TRADE_UUID, "상품", "a".repeat(41), IDEMPOTENCY_KEY))
 				.isInstanceOf(InvalidPaymentValueException.class);
 		assertThatThrownBy(() -> createWith(TRADE_UUID, "상품", "PURCHASE_TERMS", "a".repeat(121)))
+				.isInstanceOf(InvalidPaymentValueException.class);
+	}
+
+	@Test
+	@DisplayName("상품명 길이는 UTF-16 길이가 아닌 코드포인트 수로 100자까지 허용한다")
+	void acceptsProductNameUpTo100CodePoints() {
+		// 보조 평면 문자(U+1F600)는 UTF-16으로 2칸
+		String supplementary = "\uD83D\uDE00";
+		String onlySupplementary = supplementary.repeat(100);
+		String mixed = "가".repeat(50) + supplementary.repeat(50);
+
+		assertThat(onlySupplementary.length()).isEqualTo(200);
+		assertThat(createWith(TRADE_UUID, onlySupplementary, "PURCHASE_TERMS", IDEMPOTENCY_KEY)
+						.payment()
+						.getProductNameSnapshot())
+				.isEqualTo(onlySupplementary);
+		assertThat(createWith(TRADE_UUID, mixed, "PURCHASE_TERMS", IDEMPOTENCY_KEY)
+						.payment()
+						.getProductNameSnapshot())
+				.isEqualTo(mixed);
+	}
+
+	@Test
+	@DisplayName("보조 평면 문자를 포함해 상품명이 101자이면 거절한다")
+	void rejectsProductNameOver100CodePoints() {
+		String supplementary = "\uD83D\uDE00";
+		String onlySupplementary = supplementary.repeat(101);
+		String mixed = "a".repeat(51) + supplementary.repeat(50);
+
+		assertThatThrownBy(
+						() -> createWith(TRADE_UUID, onlySupplementary, "PURCHASE_TERMS", IDEMPOTENCY_KEY))
+				.isInstanceOf(InvalidPaymentValueException.class);
+		assertThatThrownBy(() -> createWith(TRADE_UUID, mixed, "PURCHASE_TERMS", IDEMPOTENCY_KEY))
 				.isInstanceOf(InvalidPaymentValueException.class);
 	}
 
@@ -166,7 +206,7 @@ class PaymentTest {
 		Payment payment = paymentIn(PaymentStatus.PROCESSING);
 
 		Optional<PaymentStatusChange> change =
-				payment.succeed(CHARGE_ID, AMOUNT, PaymentChangeSource.WEBHOOK, NOW);
+				payment.succeed(CHARGE_ID, AMOUNT.getAmount(), "USD", PaymentChangeSource.WEBHOOK, NOW);
 
 		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
 		assertThat(payment.getProviderChargeId()).isEqualTo(CHARGE_ID);
@@ -185,7 +225,7 @@ class PaymentTest {
 	void cannotSucceedFromReady() {
 		Payment payment = newPayment();
 
-		assertThatThrownBy(() -> payment.succeed(CHARGE_ID, AMOUNT, PaymentChangeSource.WEBHOOK, NOW))
+		assertThatThrownBy(() -> payment.succeed(CHARGE_ID, AMOUNT.getAmount(), "USD", PaymentChangeSource.WEBHOOK, NOW))
 				.isInstanceOf(InvalidPaymentStateTransitionException.class);
 		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.READY);
 	}
@@ -195,14 +235,57 @@ class PaymentTest {
 	void rejectsSuccessWhenProviderAmountDiffers() {
 		Payment payment = paymentIn(PaymentStatus.PROCESSING);
 
-		assertThatThrownBy(
-						() ->
-								payment.succeed(
-										CHARGE_ID, usd("24.99"), PaymentChangeSource.WEBHOOK, NOW))
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, new BigDecimal("24.99"), "USD"))
 				.isInstanceOf(PaymentAmountMismatchException.class);
 		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
 		assertThat(payment.getProviderChargeId()).isNull();
 		assertThat(payment.getApprovedAt()).isNull();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"EUR", "KRW", "", " "})
+	@DisplayName("PG 통화가 USD가 아니면 상태와 승인 정보를 바꾸지 않고 거절한다")
+	void rejectsSuccessWhenProviderCurrencyDiffers(String currency) {
+		Payment payment = paymentIn(PaymentStatus.PROCESSING);
+
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, AMOUNT.getAmount(), currency))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(payment.getProviderChargeId()).isNull();
+		assertThat(payment.getApprovedAt()).isNull();
+	}
+
+	@Test
+	@DisplayName("PG 통화가 null이거나 PG 금액이 null이면 불일치로 거절한다")
+	void rejectsSuccessWhenProviderValuesAreNull() {
+		Payment payment = paymentIn(PaymentStatus.PROCESSING);
+
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, AMOUNT.getAmount(), null))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, null, "USD"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"usd", "USD", "Usd"})
+	@DisplayName("PG 통화 코드는 대소문자를 구분하지 않는다")
+	void acceptsProviderCurrencyRegardlessOfCase(String currency) {
+		Payment payment = paymentIn(PaymentStatus.PROCESSING);
+
+		succeedWith(payment, CHARGE_ID, AMOUNT.getAmount(), currency);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+	}
+
+	@Test
+	@DisplayName("PG 금액은 scale이 달라도 값이 같으면 일치한다")
+	void acceptsProviderAmountWithDifferentScale() {
+		Payment payment = paymentIn(PaymentStatus.PROCESSING);
+
+		succeedWith(payment, CHARGE_ID, new BigDecimal("25"), "USD");
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
 	}
 
 	@Test
@@ -211,7 +294,7 @@ class PaymentTest {
 		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);
 
 		Optional<PaymentStatusChange> change =
-				payment.succeed(CHARGE_ID, AMOUNT, PaymentChangeSource.WEBHOOK, NOW.plusSeconds(60));
+				payment.succeed(CHARGE_ID, AMOUNT.getAmount(), "USD", PaymentChangeSource.WEBHOOK, NOW.plusSeconds(60));
 
 		assertThat(change).isEmpty();
 		assertThat(payment.getApprovedAt()).isEqualTo(NOW);
@@ -222,10 +305,55 @@ class PaymentTest {
 	void rejectsSuccessWithDifferentChargeId() {
 		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);
 
-		assertThatThrownBy(
-						() -> payment.succeed("ch_other", AMOUNT, PaymentChangeSource.WEBHOOK, NOW))
+		assertThatThrownBy(() -> succeedWith(payment, "ch_other", AMOUNT.getAmount(), "USD"))
 				.isInstanceOf(InvalidPaymentStateTransitionException.class);
 		assertThat(payment.getProviderChargeId()).isEqualTo(CHARGE_ID);
+	}
+
+	@Test
+	@DisplayName("이미 성공한 결제에 금액 또는 통화가 다른 재전달이 오면 불일치로 거절한다")
+	void rejectsDuplicateSuccessWithDifferentAmountOrCurrency() {
+		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);
+
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, new BigDecimal("24.99"), "USD"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, AMOUNT.getAmount(), "EUR"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+	}
+
+	@Test
+	@DisplayName("환불 이후 같은 승인 결과가 재전달되면 무시하고 REFUNDED와 최초 승인 시각을 유지한다")
+	void ignoresDuplicateSuccessAfterRefund() {
+		Payment payment = paymentIn(PaymentStatus.REFUNDED);
+
+		Optional<PaymentStatusChange> change =
+				payment.succeed(
+						CHARGE_ID,
+						AMOUNT.getAmount(),
+						"USD",
+						PaymentChangeSource.WEBHOOK,
+						NOW.plusSeconds(60));
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+		assertThat(payment.getApprovedAt()).isEqualTo(NOW);
+		assertThat(payment.getProviderChargeId()).isEqualTo(CHARGE_ID);
+	}
+
+	@Test
+	@DisplayName("환불 이후 승인 정보가 충돌하면 상태를 바꾸지 않고 거절한다")
+	void rejectsConflictingSuccessAfterRefund() {
+		Payment payment = paymentIn(PaymentStatus.REFUNDED);
+
+		assertThatThrownBy(() -> succeedWith(payment, "ch_other", AMOUNT.getAmount(), "USD"))
+				.isInstanceOf(InvalidPaymentStateTransitionException.class);
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, new BigDecimal("24.99"), "USD"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThatThrownBy(() -> succeedWith(payment, CHARGE_ID, AMOUNT.getAmount(), "EUR"))
+				.isInstanceOf(PaymentAmountMismatchException.class);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+		assertThat(payment.getApprovedAt()).isEqualTo(NOW);
 	}
 
 	@ParameterizedTest
@@ -369,16 +497,6 @@ class PaymentTest {
 				payment.refund(AMOUNT, "단순 변심", PaymentChangeSource.ADMIN);
 
 		assertThat(change).isEmpty();
-	}
-
-	@Test
-	@DisplayName("REFUNDED 이후에는 결제 성공으로 되돌릴 수 없다")
-	void cannotSucceedAfterRefund() {
-		Payment payment = paymentIn(PaymentStatus.REFUNDED);
-
-		assertThatThrownBy(() -> payment.succeed(CHARGE_ID, AMOUNT, PaymentChangeSource.WEBHOOK, NOW))
-				.isInstanceOf(InvalidPaymentStateTransitionException.class);
-		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
 	}
 
 	@Test

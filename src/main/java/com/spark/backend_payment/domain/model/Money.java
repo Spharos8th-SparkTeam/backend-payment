@@ -39,6 +39,15 @@ public final class Money {
 		return new Money(amount.setScale(SCALE, RoundingMode.UNNECESSARY), currency);
 	}
 
+	// PG 원본 값은 Money로 변환하기 전에 비교해, 형식이 잘못된 값도 불일치로 처리
+	public boolean matchesProvider(BigDecimal providerAmount, String providerCurrencyCode) {
+		if (providerAmount == null || providerCurrencyCode == null) {
+			return false;
+		}
+		return currency.name().equalsIgnoreCase(providerCurrencyCode)
+				&& amount.compareTo(providerAmount) == 0;
+	}
+
 	public BigDecimal getAmount() {
 		return amount;
 	}
