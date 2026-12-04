@@ -51,13 +51,20 @@ public class PaymentRefund {
 				refundUuid, payment.getPaymentUuid(), payment.getAmount(), reason, idempotencyKey);
 	}
 
-	public void markProcessing() {
-		// SUCCEEDED는 반드시 PROCESSING을 거친 상태이므로 처리 중 알림 재전달로 보고 무시
-		if (status == RefundStatus.PROCESSING || status == RefundStatus.SUCCEEDED) {
+	public void markProcessing(String providerRefundId) {
+		Payment.requireText(providerRefundId, MAX_PROVIDER_ID_LENGTH, "PG 환불 식별자");
+
+		// 이미 연결된 PG 환불의 재전달은 이후 상태(SUCCEEDED, FAILED)와 무관하게 전이 검사 없이 무시
+		if (providerRefundId.equals(this.providerRefundId)) {
 			return;
 		}
+		if (status == RefundStatus.PROCESSING) {
+			throw new InvalidRefundStateTransitionException("이미 다른 PG 환불이 연결된 환불입니다.");
+		}
 		assertCanTransitionTo(RefundStatus.PROCESSING);
+
 		status = RefundStatus.PROCESSING;
+		this.providerRefundId = providerRefundId;
 	}
 
 	public void succeed(
@@ -76,11 +83,14 @@ public class PaymentRefund {
 			return;
 		}
 		assertCanTransitionTo(RefundStatus.SUCCEEDED);
+		// 처리 중에 연결한 PG 환불과 다른 식별자의 성공 통지는 충돌
+		if (!providerRefundId.equals(this.providerRefundId)) {
+			throw new InvalidRefundStateTransitionException("연결된 PG 환불과 다른 식별자의 성공 통지입니다.");
+		}
 		// PG가 보고한 금액·통화가 다르면 상태를 바꾸지 않음
 		assertProviderAmountMatches(providerAmount, providerCurrencyCode);
 
 		status = RefundStatus.SUCCEEDED;
-		this.providerRefundId = providerRefundId;
 		this.completedAt = now;
 	}
 

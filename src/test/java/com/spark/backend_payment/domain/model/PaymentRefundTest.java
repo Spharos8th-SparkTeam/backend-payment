@@ -77,9 +77,9 @@ class PaymentRefundTest {
 		PaymentRefund refund = newRefund();
 		switch (target) {
 			case READY -> {}
-			case PROCESSING -> refund.markProcessing();
+			case PROCESSING -> refund.markProcessing(PROVIDER_REFUND_ID);
 			case SUCCEEDED -> {
-				refund.markProcessing();
+				refund.markProcessing(PROVIDER_REFUND_ID);
 				succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), "USD");
 			}
 			case FAILED -> refund.fail("PG 거절");
@@ -148,32 +148,102 @@ class PaymentRefundTest {
 	void marksProcessingIdempotently() {
 		PaymentRefund refund = newRefund();
 
-		refund.markProcessing();
-		refund.markProcessing();
+		refund.markProcessing(PROVIDER_REFUND_ID);
+		refund.markProcessing(PROVIDER_REFUND_ID);
 
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
 	}
 
 	@Test
-	@DisplayName("FAILED 환불은 PROCESSING으로 전이할 수 없다")
-	void cannotMarkProcessingFromFailed() {
+	@DisplayName("처리 중 환불에 다른 PG 환불 식별자가 오면 충돌로 거절한다")
+	void rejectsMarkProcessingWithDifferentRefundId() {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+
+		assertThatThrownBy(() -> refund.markProcessing("re_other"))
+				.isInstanceOf(InvalidRefundStateTransitionException.class);
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
+	}
+
+	@Test
+	@DisplayName("PG 환불 식별자가 비어 있으면 거절한다")
+	void rejectsBlankRefundIdOnMarkProcessing() {
+		PaymentRefund refund = newRefund();
+
+		assertThatThrownBy(() -> refund.markProcessing(" "))
+				.isInstanceOf(InvalidPaymentValueException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.READY);
+	}
+
+	@Test
+	@DisplayName("처리 시작 전에 실패한 환불에는 어떤 PG 환불 식별자로도 처리를 시작할 수 없다")
+	void cannotMarkProcessingFromFailedWithoutProcessing() {
 		PaymentRefund refund = refundIn(RefundStatus.FAILED);
 
-		assertThatThrownBy(refund::markProcessing)
+		assertThatThrownBy(() -> refund.markProcessing(PROVIDER_REFUND_ID))
 				.isInstanceOf(InvalidRefundStateTransitionException.class);
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.FAILED);
+		assertThat(refund.getProviderRefundId()).isNull();
 	}
 
 	@Test
-	@DisplayName("성공 이후 처리 중 알림이 재전달되면 무시하고 SUCCEEDED와 환불 정보를 유지한다")
+	@DisplayName("처리 단계를 거쳐 실패한 환불에 같은 알림이 재전달되면 무시하고 FAILED와 최초 실패 사유를 유지한다")
+	void ignoresDuplicateMarkProcessingAfterFailure() {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+		refund.fail("PG 거절");
+
+		refund.markProcessing(PROVIDER_REFUND_ID);
+
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.FAILED);
+		assertThat(refund.getFailureReason()).isEqualTo("PG 거절");
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
+	}
+
+	@Test
+	@DisplayName("처리 단계를 거쳐 실패한 환불에 다른 PG 환불 식별자가 오면 거절한다")
+	void rejectsMarkProcessingWithDifferentRefundIdAfterFailure() {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+		refund.fail("PG 거절");
+
+		assertThatThrownBy(() -> refund.markProcessing("re_other"))
+				.isInstanceOf(InvalidRefundStateTransitionException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.FAILED);
+		assertThat(refund.getFailureReason()).isEqualTo("PG 거절");
+	}
+
+	@Test
+	@DisplayName("성공 이후 같은 처리 중 알림이 재전달되면 무시하고 SUCCEEDED와 환불 정보를 유지한다")
 	void ignoresDuplicateMarkProcessingAfterSuccess() {
 		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
 
-		refund.markProcessing();
+		refund.markProcessing(PROVIDER_REFUND_ID);
 
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
 		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
 		assertThat(refund.getCompletedAt()).isEqualTo(NOW);
+	}
+
+	@Test
+	@DisplayName("성공 이후 다른 PG 환불 식별자의 처리 중 알림은 거절한다")
+	void rejectsMarkProcessingWithDifferentRefundIdAfterSuccess() {
+		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
+
+		assertThatThrownBy(() -> refund.markProcessing("re_other"))
+				.isInstanceOf(InvalidRefundStateTransitionException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
+	}
+
+	@Test
+	@DisplayName("처리 중에 연결한 PG 환불과 다른 식별자의 성공 통지는 상태를 바꾸지 않고 거절한다")
+	void rejectsSuccessWithDifferentRefundIdWhileProcessing() {
+		PaymentRefund refund = refundIn(RefundStatus.PROCESSING);
+
+		assertThatThrownBy(() -> succeedWith(refund, "re_other", AMOUNT.getAmount(), "USD"))
+				.isInstanceOf(InvalidRefundStateTransitionException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
+		assertThat(refund.getCompletedAt()).isNull();
 	}
 
 	@Test
@@ -208,7 +278,7 @@ class PaymentRefundTest {
 						() -> succeedWith(refund, PROVIDER_REFUND_ID, new BigDecimal("10.00"), "USD"))
 				.isInstanceOf(PaymentAmountMismatchException.class);
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
-		assertThat(refund.getProviderRefundId()).isNull();
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
 		assertThat(refund.getCompletedAt()).isNull();
 	}
 
@@ -222,7 +292,7 @@ class PaymentRefundTest {
 						() -> succeedWith(refund, PROVIDER_REFUND_ID, AMOUNT.getAmount(), currency))
 				.isInstanceOf(PaymentAmountMismatchException.class);
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.PROCESSING);
-		assertThat(refund.getProviderRefundId()).isNull();
+		assertThat(refund.getProviderRefundId()).isEqualTo(PROVIDER_REFUND_ID);
 		assertThat(refund.getCompletedAt()).isNull();
 	}
 
