@@ -26,8 +26,7 @@ class HexagonalArchitectureTest {
                         .resideInAPackage("..domain..")
                         .should()
                         .dependOnClassesThat()
-                        .resideInAnyPackage("..application..", "..adaptor..", "..config..")
-                        .allowEmptyShould(true);
+                        .resideInAnyPackage("..application..", "..adaptor..", "..config..");
 
                 rule.check(classes);
         }
@@ -42,8 +41,7 @@ class HexagonalArchitectureTest {
                         .resideInAnyPackage(
                                         "org.springframework..",
                                         "jakarta.persistence..",
-                                        "javax.persistence..")
-                        .allowEmptyShould(true);
+                                        "javax.persistence..");
 
                 rule.check(classes);
         }
@@ -59,8 +57,7 @@ class HexagonalArchitectureTest {
                                         "org.springframework.web..",
                                         "org.springframework.http..",
                                         "jakarta.servlet..",
-                                        "javax.servlet..")
-                        .allowEmptyShould(true);
+                                        "javax.servlet..");
 
                 rule.check(classes);
         }
@@ -72,8 +69,7 @@ class HexagonalArchitectureTest {
                         .resideInAPackage("..domain..")
                         .should()
                         .dependOnClassesThat()
-                        .resideInAnyPackage("..common.error..", "..common.response..")
-                        .allowEmptyShould(true);
+                        .resideInAnyPackage("..common.error..", "..common.response..");
 
                 rule.check(classes);
         }
