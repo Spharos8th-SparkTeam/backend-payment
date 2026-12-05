@@ -32,7 +32,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @DataJpaTest
@@ -122,6 +124,87 @@ class PaymentPersistenceAdapterTest {
 	}
 
 	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	@DisplayName("이력 저장 실패 시 외부 트랜잭션 없이도 결제 상태 변경이 롤백된다")
+	void rollsBackPaymentWhenStatusLogFailsWithoutOuterTransaction() {
+		String idempotencyKey = "idem-atomic-rollback-" + UUID.randomUUID();
+		String providerIntentId = "pi_atomic_" + UUID.randomUUID();
+		Payment.Creation creation = createPayment(idempotencyKey);
+		try {
+			paymentPersistenceAdapter.save(creation.payment(), creation.statusChange());
+
+			Payment payment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			payment.markProcessing(providerIntentId, PaymentChangeSource.SYSTEM);
+			payment.succeed(
+							"ch_atomic_" + UUID.randomUUID(),
+							payment.getAmount().getAmount(),
+							"USD",
+							PaymentChangeSource.WEBHOOK,
+							Instant.parse("2026-01-01T01:00:00Z"))
+					.orElseThrow();
+
+			PaymentStatusChange oversizedReason = new PaymentStatusChange(
+					PaymentStatus.PROCESSING,
+					PaymentStatus.SUCCEEDED,
+					PaymentChangeSource.WEBHOOK,
+					"r".repeat(501));
+
+			assertThatThrownBy(() -> paymentPersistenceAdapter.save(payment, oversizedReason))
+					.isInstanceOf(RuntimeException.class);
+
+			Payment reloaded = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			assertThat(reloaded.getStatus()).isEqualTo(PaymentStatus.READY);
+			assertThat(reloaded.getProviderIntentId()).isNull();
+			assertThat(reloaded.getProviderChargeId()).isNull();
+			assertThat(paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(
+							creation.payment().getPaymentUuid().toString()))
+					.hasSize(1)
+					.first()
+					.extracting(log -> log.getCurrentStatus())
+					.isEqualTo(PaymentStatus.READY);
+		} finally {
+			cleanupCommittedPayment(creation.payment().getPaymentUuid());
+		}
+	}
+
+	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	@DisplayName("provider_intent UNIQUE 위반은 멱등 키 충돌로 변환하지 않는다")
+	void doesNotMapProviderIntentConflictToIdempotencyException() {
+		String sharedIntent = "pi_shared_intent_" + UUID.randomUUID();
+		Payment.Creation firstCreation = createPayment("idem-intent-1-" + UUID.randomUUID());
+		Payment.Creation secondCreation = createPayment("idem-intent-2-" + UUID.randomUUID());
+		try {
+			Payment first = firstCreation.payment();
+			first.markProcessing(sharedIntent, PaymentChangeSource.SYSTEM);
+			paymentPersistenceAdapter.save(
+					first,
+					new PaymentStatusChange(
+							PaymentStatus.READY, PaymentStatus.PROCESSING, PaymentChangeSource.SYSTEM, null));
+
+			Payment second = secondCreation.payment();
+			second.markProcessing(sharedIntent, PaymentChangeSource.SYSTEM);
+
+			assertThatThrownBy(() -> paymentPersistenceAdapter.save(
+							second,
+							new PaymentStatusChange(
+									PaymentStatus.READY,
+									PaymentStatus.PROCESSING,
+									PaymentChangeSource.SYSTEM,
+									null)))
+					.isInstanceOf(DataIntegrityViolationException.class)
+					.isNotInstanceOf(IdempotencyKeyConflictException.class);
+		} finally {
+			cleanupCommittedPayment(firstCreation.payment().getPaymentUuid());
+			cleanupCommittedPayment(secondCreation.payment().getPaymentUuid());
+		}
+	}
+
+	@Test
 	@DisplayName("환불을 저장하고 결제 UUID로 조회한다")
 	void savesAndFindsRefund() {
 		Payment.Creation creation = createPayment("idem-refund-1");
@@ -154,8 +237,9 @@ class PaymentPersistenceAdapterTest {
 	@Test
 	@DisplayName("웹훅 Entity를 provider_event_id 기준으로 저장한다")
 	void savesWebhookEntity() {
+		String eventId = "evt_" + UUID.randomUUID();
 		PaymentWebhookEntity entity = new PaymentWebhookEntity(
-				"evt_test_1",
+				eventId,
 				UUID.randomUUID().toString(),
 				"payment_intent.succeeded",
 				PaymentWebhookStatus.RECEIVED,
@@ -165,8 +249,15 @@ class PaymentPersistenceAdapterTest {
 
 		paymentWebhookJpaRepository.saveAndFlush(entity);
 
-		assertThat(paymentWebhookJpaRepository.findById("evt_test_1")).isPresent();
-		assertThat(paymentJpaRepository.count()).isZero();
+		assertThat(paymentWebhookJpaRepository.findById(eventId)).isPresent();
+	}
+
+	private void cleanupCommittedPayment(UUID paymentUuid) {
+		String uuid = paymentUuid.toString();
+		paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(uuid).forEach(paymentStatusLogJpaRepository::delete);
+		paymentJpaRepository.findByPaymentUuid(uuid).ifPresent(paymentJpaRepository::delete);
+		paymentJpaRepository.flush();
+		paymentStatusLogJpaRepository.flush();
 	}
 
 	private static Payment.Creation createPayment(String idempotencyKey) {
