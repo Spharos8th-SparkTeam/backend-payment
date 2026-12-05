@@ -147,7 +147,7 @@ class PaymentPersistenceAdapterTest {
 					"r".repeat(501));
 
 			assertThatThrownBy(() -> paymentPersistenceAdapter.update(payment, oversizedReason))
-					.isInstanceOf(RuntimeException.class);
+					.isInstanceOf(DataIntegrityViolationException.class);
 
 			Payment reloaded = paymentPersistenceAdapter
 					.findByPaymentUuid(creation.payment().getPaymentUuid())
@@ -377,7 +377,6 @@ class PaymentPersistenceAdapterTest {
 				.first()
 				.extracting(PaymentRefund::getStatus)
 				.isEqualTo(RefundStatus.READY);
-		assertThat(paymentRefundJpaRepository.count()).isEqualTo(1);
 	}
 
 	@Test

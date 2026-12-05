@@ -12,13 +12,11 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 @Component
-@RequiredArgsConstructor
 public class PaymentRefundPersistenceAdapter implements PaymentRefundRepositoryPort {
 
 	// MySQL: UNIQUE(idempotency_key) 인덱스명. provider_refund_id 등과 구분한다.
@@ -26,6 +24,13 @@ public class PaymentRefundPersistenceAdapter implements PaymentRefundRepositoryP
 
 	private final PaymentRefundJpaRepository paymentRefundJpaRepository;
 	private final PaymentRefundEntityMapper paymentRefundEntityMapper;
+
+	public PaymentRefundPersistenceAdapter(
+			PaymentRefundJpaRepository paymentRefundJpaRepository,
+			PaymentRefundEntityMapper paymentRefundEntityMapper) {
+		this.paymentRefundJpaRepository = paymentRefundJpaRepository;
+		this.paymentRefundEntityMapper = paymentRefundEntityMapper;
+	}
 
 	@Override
 	@Transactional

@@ -8,8 +8,6 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
-import jakarta.persistence.PrePersist;
-import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -21,7 +19,7 @@ import lombok.NoArgsConstructor;
 @Entity
 @Table(name = "payment_refund")
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-public class PaymentRefundEntity {
+public class PaymentRefundEntity extends BaseEntity {
 
 	@Id
 	@GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -58,12 +56,6 @@ public class PaymentRefundEntity {
 	@Column(name = "completed_at")
 	private Instant completedAt;
 
-	@Column(name = "created_at", nullable = false)
-	private Instant createdAt;
-
-	@Column(name = "updated_at", nullable = false)
-	private Instant updatedAt;
-
 	public PaymentRefundEntity(
 			String refundUuid,
 			String paymentUuid,
@@ -95,19 +87,5 @@ public class PaymentRefundEntity {
 		this.providerRefundId = providerRefundId;
 		this.failureReason = failureReason;
 		this.completedAt = completedAt;
-	}
-
-	@PrePersist
-	void onCreate() {
-		Instant now = Instant.now();
-		if (createdAt == null) {
-			createdAt = now;
-		}
-		updatedAt = now;
-	}
-
-	@PreUpdate
-	void onUpdate() {
-		updatedAt = Instant.now();
 	}
 }

@@ -11,7 +11,6 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.PrePersist;
-import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 import jakarta.persistence.Version;
@@ -26,10 +25,12 @@ import lombok.NoArgsConstructor;
 @Table(
 		name = "payment",
 		uniqueConstraints = {
-			@UniqueConstraint(name = "uk_payment_provider_intent", columnNames = {"provider_name", "provider_intent_id"})
+			@UniqueConstraint(
+					name = "uk_payment_provider_intent",
+					columnNames = {"provider_name", "provider_intent_id"})
 		})
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-public class PaymentEntity {
+public class PaymentEntity extends BaseEntity {
 
 	@Id
 	@GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -105,12 +106,6 @@ public class PaymentEntity {
 	@Column(name = "version", nullable = false)
 	private Long version;
 
-	@Column(name = "created_at", nullable = false)
-	private Instant createdAt;
-
-	@Column(name = "updated_at", nullable = false)
-	private Instant updatedAt;
-
 	public PaymentEntity(
 			String paymentUuid,
 			String tradeUuid,
@@ -178,19 +173,9 @@ public class PaymentEntity {
 	}
 
 	@PrePersist
-	void onCreate() {
-		Instant now = Instant.now();
-		if (createdAt == null) {
-			createdAt = now;
-		}
-		updatedAt = now;
+	void initializeVersion() {
 		if (version == null) {
 			version = 0L;
 		}
-	}
-
-	@PreUpdate
-	void onUpdate() {
-		updatedAt = Instant.now();
 	}
 }
