@@ -83,8 +83,7 @@ class HexagonalArchitectureTest {
                         .resideInAPackage("..application..")
                         .should()
                         .dependOnClassesThat()
-                        .resideInAPackage("..adaptor..")
-                        .allowEmptyShould(true);
+                        .resideInAPackage("..adaptor..");
 
                 rule.check(classes);
         }
@@ -101,8 +100,7 @@ class HexagonalArchitectureTest {
                                         "..adaptor.out.mysql.repository..",
                                         "org.springframework.data..",
                                         "jakarta.persistence..",
-                                        "javax.persistence..")
-                        .allowEmptyShould(true);
+                                        "javax.persistence..");
 
                 rule.check(classes);
         }
@@ -115,8 +113,7 @@ class HexagonalArchitectureTest {
                         .should()
                         .dependOnClassesThat()
                         .resideInAnyPackage(
-                                        "..adaptor.in.web.request..", "..adaptor.in.web.response..")
-                        .allowEmptyShould(true);
+                                        "..adaptor.in.web.request..", "..adaptor.in.web.response..");
 
                 rule.check(classes);
         }
@@ -132,8 +129,7 @@ class HexagonalArchitectureTest {
                                         "..adaptor.out.pg..",
                                         "..adaptor.out.feign..",
                                         "org.springframework.cloud.openfeign..",
-                                        "feign..")
-                        .allowEmptyShould(true);
+                                        "feign..");
 
                 rule.check(classes);
         }
@@ -147,8 +143,7 @@ class HexagonalArchitectureTest {
                         .resideInAPackage("..adaptor.in..")
                         .should()
                         .dependOnClassesThat()
-                        .resideInAPackage("..adaptor.out..")
-                        .allowEmptyShould(true);
+                        .resideInAPackage("..adaptor.out..");
 
                 rule.check(classes);
         }
@@ -160,8 +155,7 @@ class HexagonalArchitectureTest {
                         .resideInAPackage("..adaptor.out..")
                         .should()
                         .dependOnClassesThat()
-                        .resideInAPackage("..adaptor.in..")
-                        .allowEmptyShould(true);
+                        .resideInAPackage("..adaptor.in..");
 
                 rule.check(classes);
         }
@@ -202,12 +196,10 @@ class HexagonalArchitectureTest {
 
         @Test
         void hexagonalLayersShouldBeFreeOfCycles() {
-                // TODO: domain/application/adaptor 구현 후 allowEmptyShould(true) 제거
                 ArchRule rule = slices()
                         .matching("com.spark.backend_payment.(domain|application|adaptor)..")
                         .should()
-                        .beFreeOfCycles()
-                        .allowEmptyShould(true);
+                        .beFreeOfCycles();
 
                 rule.check(classes);
         }
