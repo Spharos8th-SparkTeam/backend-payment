@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.spark.backend_payment.adaptor.in.web.exception.PaymentDomainExceptionHandler;
 import com.spark.backend_payment.common.support.CommonExceptionTestController;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -31,7 +32,7 @@ class GlobalExceptionHandlerTest {
         validator.afterPropertiesSet();
 
         mockMvc = MockMvcBuilders.standaloneSetup(new CommonExceptionTestController())
-                .setControllerAdvice(new GlobalExceptionHandler())
+                .setControllerAdvice(new GlobalExceptionHandler(), new PaymentDomainExceptionHandler())
                 .setValidator(validator)
                 .setMessageConverters(new JacksonJsonHttpMessageConverter())
                 .build();
@@ -155,6 +156,42 @@ class GlobalExceptionHandlerTest {
                         .contentType(MediaType.TEXT_PLAIN)
                         .content("name=test"))
                 .andExpect(status().isUnsupportedMediaType())
+                .andExpect(jsonPath("$.status").value(errorCode.getHttpStatus()))
+                .andExpect(jsonPath("$.code").value(errorCode.getCode()))
+                .andExpect(jsonPath("$.message").value(errorCode.getMessage()));
+    }
+
+    @Test
+    @DisplayName("결제 금액 불일치 도메인 예외는 HTTP 400과 PAYMENT_AMOUNT_MISMATCH를 반환한다")
+    void paymentAmountMismatchReturnsBadRequest() throws Exception {
+        ErrorCode errorCode = ErrorCode.PAYMENT_AMOUNT_MISMATCH;
+
+        mockMvc.perform(get("/test/common/payment-amount-mismatch"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(errorCode.getHttpStatus()))
+                .andExpect(jsonPath("$.code").value(errorCode.getCode()))
+                .andExpect(jsonPath("$.message").value(errorCode.getMessage()));
+    }
+
+    @Test
+    @DisplayName("결제 상태 전이 거절 도메인 예외는 HTTP 409와 INVALID_PAYMENT_STATE를 반환한다")
+    void invalidPaymentStateReturnsConflict() throws Exception {
+        ErrorCode errorCode = ErrorCode.INVALID_PAYMENT_STATE;
+
+        mockMvc.perform(get("/test/common/invalid-payment-state"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(errorCode.getHttpStatus()))
+                .andExpect(jsonPath("$.code").value(errorCode.getCode()))
+                .andExpect(jsonPath("$.message").value(errorCode.getMessage()));
+    }
+
+    @Test
+    @DisplayName("그 외 결제 도메인 예외는 HTTP 400과 INVALID_PAYMENT_REQUEST를 반환한다")
+    void paymentDomainExceptionReturnsInvalidPaymentRequest() throws Exception {
+        ErrorCode errorCode = ErrorCode.INVALID_PAYMENT_REQUEST;
+
+        mockMvc.perform(get("/test/common/payment-domain-exception"))
+                .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value(errorCode.getHttpStatus()))
                 .andExpect(jsonPath("$.code").value(errorCode.getCode()))
                 .andExpect(jsonPath("$.message").value(errorCode.getMessage()));

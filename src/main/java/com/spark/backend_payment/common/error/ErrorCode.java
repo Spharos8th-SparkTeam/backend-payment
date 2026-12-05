@@ -11,6 +11,8 @@ public enum ErrorCode {
     BUSINESS_MALFORMED_DATA(400, 4002, "필수 요청 항목이 누락되었습니다."),
     INVALID_REQUEST(400, 4003, "잘못된 파라미터입니다."),
     MISSING_PATH_VARIABLE(400, 4004, "필수 경로 변수가 누락되었습니다."),
+    PAYMENT_AMOUNT_MISMATCH(400, 4005, "PG 결제 금액이 요청 금액과 일치하지 않습니다."),
+    INVALID_PAYMENT_REQUEST(400, 4006, "잘못된 결제 요청입니다."),
 
     // HTTP 401 Unauthorized (4100~4199)
     // 인증 관련 코드는 Security 연동 시 추가한다.
@@ -25,7 +27,7 @@ public enum ErrorCode {
     METHOD_NOT_ALLOWED(405, 4500, "지원하지 않는 HTTP 메서드입니다."),
 
     // HTTP 409 Conflict (4900~4999)
-    // 결제 상태 충돌 등 도메인 코드는 비즈니스 로직 구현 시 추가한다.
+    INVALID_PAYMENT_STATE(409, 4900, "허용되지 않은 결제 상태 변경입니다."),
 
     // HTTP 413 Content Too Large (4130~4139)
     PAYLOAD_TOO_LARGE(413, 4130, "업로드 용량 제한을 초과했습니다."),

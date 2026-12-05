@@ -1,0 +1,42 @@
+package com.spark.backend_payment.adaptor.in.web.exception;
+
+import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.common.error.ErrorResponseDTO;
+import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
+import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
+import com.spark.backend_payment.domain.exception.PaymentDomainException;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@Slf4j
+@Order(Ordered.HIGHEST_PRECEDENCE)
+@RestControllerAdvice
+public class PaymentDomainExceptionHandler {
+
+	@ExceptionHandler(PaymentAmountMismatchException.class)
+	public ResponseEntity<ErrorResponseDTO> handleAmountMismatch(PaymentAmountMismatchException exception) {
+		log.warn("결제 금액 불일치");
+		return buildErrorResponse(ErrorCode.PAYMENT_AMOUNT_MISMATCH);
+	}
+
+	@ExceptionHandler(InvalidPaymentStateTransitionException.class)
+	public ResponseEntity<ErrorResponseDTO> handleInvalidTransition(
+			InvalidPaymentStateTransitionException exception) {
+		log.warn("결제 상태 전이 거절");
+		return buildErrorResponse(ErrorCode.INVALID_PAYMENT_STATE);
+	}
+
+	@ExceptionHandler(PaymentDomainException.class)
+	public ResponseEntity<ErrorResponseDTO> handleDomain(PaymentDomainException exception) {
+		log.warn("결제 도메인 거절. type={}", exception.getClass().getSimpleName());
+		return buildErrorResponse(ErrorCode.INVALID_PAYMENT_REQUEST);
+	}
+
+	private ResponseEntity<ErrorResponseDTO> buildErrorResponse(ErrorCode errorCode) {
+		return ResponseEntity.status(errorCode.getHttpStatus()).body(new ErrorResponseDTO(errorCode));
+	}
+}
