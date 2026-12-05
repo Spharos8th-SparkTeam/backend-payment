@@ -51,15 +51,47 @@ public class PaymentRefund {
 				refundUuid, payment.getPaymentUuid(), payment.getAmount(), reason, idempotencyKey);
 	}
 
+	// DB에서 읽은 값을 도메인으로 복원한다. 상태 변경 이력을 새로 만들지 않는다.
+	public static PaymentRefund restore(
+			UUID refundUuid,
+			UUID paymentUuid,
+			Money amount,
+			String reason,
+			String idempotencyKey,
+			RefundStatus status,
+			String providerRefundId,
+			String failureReason,
+			Instant completedAt) {
+		Payment.requireNonNull(refundUuid, "환불 식별자");
+		Payment.requireNonNull(paymentUuid, "결제 식별자");
+		Payment.requireNonNull(amount, "환불 금액");
+		Payment.requireNonNull(status, "환불 상태");
+		Payment.requireText(reason, MAX_REASON_LENGTH, "환불 사유");
+		Payment.requireText(idempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH, "멱등 키");
+		if (providerRefundId != null) {
+			Payment.requireText(providerRefundId, MAX_PROVIDER_ID_LENGTH, "PG 환불 식별자");
+		}
+		if (failureReason != null) {
+			Payment.requireText(failureReason, MAX_REASON_LENGTH, "환불 실패 사유");
+		}
+
+		PaymentRefund refund = new PaymentRefund(refundUuid, paymentUuid, amount, reason, idempotencyKey);
+		refund.status = status;
+		refund.providerRefundId = providerRefundId;
+		refund.failureReason = failureReason;
+		refund.completedAt = completedAt;
+		return refund;
+	}
+
 	public void markProcessing(String providerRefundId) {
 		Payment.requireText(providerRefundId, MAX_PROVIDER_ID_LENGTH, "PG 환불 식별자");
 
-		// 이미 연결된 PG 환불의 재전달은 이후 상태(SUCCEEDED, FAILED)와 무관하게 전이 검사 없이 무시
+		 // 동일한 PG 환불 ID가 다시 전달되면 현재 상태와 관계없이 중복 처리 방지
 		if (providerRefundId.equals(this.providerRefundId)) {
 			return;
 		}
 		if (status == RefundStatus.PROCESSING) {
-			throw new InvalidRefundStateTransitionException("이미 다른 PG 환불이 연결된 환불입니다.");
+			throw new InvalidRefundStateTransitionException("이미 다른 PG 환불 ID가 연결되어 있습니다.");
 		}
 		assertCanTransitionTo(RefundStatus.PROCESSING);
 
@@ -83,9 +115,9 @@ public class PaymentRefund {
 			return;
 		}
 		assertCanTransitionTo(RefundStatus.SUCCEEDED);
-		// 처리 중에 연결한 PG 환불과 다른 식별자의 성공 통지는 충돌
+		// 다른 환불 건의 성공 결과가 반영되는 것을 방지
 		if (!providerRefundId.equals(this.providerRefundId)) {
-			throw new InvalidRefundStateTransitionException("연결된 PG 환불과 다른 식별자의 성공 통지입니다.");
+			throw new InvalidRefundStateTransitionException("기존 PG 환불 ID와 전달받은 PG 환불 ID가 일치하지 않습니다.");
 		}
 		// PG가 보고한 금액·통화가 다르면 상태를 바꾸지 않음
 		assertProviderAmountMatches(providerAmount, providerCurrencyCode);

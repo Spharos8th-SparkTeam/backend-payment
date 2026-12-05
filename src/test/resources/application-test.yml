@@ -1,0 +1,30 @@
+# 격리 DB(payment_test) + ddl-auto validate.
+# 스키마는 reference/database/payment-current.sql 을 payment_test 에 적용한다.
+# DB 계정은 .env 의 DB_USERNAME / DB_PASSWORD 를 spring.config.import 로 읽는다.
+spring:
+  config:
+    import:
+      - optional:file:.env[.properties]
+  datasource:
+    url: ${PAYMENT_TEST_DB_URL:jdbc:mysql://localhost:3306/payment_test?serverTimezone=Asia/Seoul&characterEncoding=UTF-8}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+
+  cloud:
+    config:
+      enabled: false
+      import-check:
+        enabled: false
+
+eureka:
+  client:
+    enabled: false

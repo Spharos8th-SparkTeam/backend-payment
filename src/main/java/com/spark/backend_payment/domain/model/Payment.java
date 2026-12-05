@@ -121,6 +121,79 @@ public class Payment {
 		return new Creation(payment, statusChange);
 	}
 
+	// DB에서 읽은 값을 도메인으로 복원한다. 상태 변경 이력을 새로 만들지 않는다.
+	public static Payment restore(
+			UUID paymentUuid,
+			UUID tradeUuid,
+			UUID buyerUuid,
+			UUID productUuid,
+			Money amount,
+			PaymentMethod method,
+			PaymentProvider provider,
+			String productNameSnapshot,
+			String termsCode,
+			String termsVersion,
+			Instant termsAgreedAt,
+			String idempotencyKey,
+			PaymentStatus status,
+			String providerIntentId,
+			String providerChargeId,
+			Instant approvedAt,
+			Instant failedAt,
+			Instant canceledAt,
+			String failureCode,
+			String failureReason) {
+		requireNonNull(paymentUuid, "결제 식별자");
+		requireNonNull(tradeUuid, "거래 식별자");
+		requireNonNull(buyerUuid, "구매자 식별자");
+		requireNonNull(productUuid, "상품 식별자");
+		requireNonNull(amount, "결제 금액");
+		requireNonNull(method, "결제 수단");
+		requireNonNull(provider, "결제 제공자");
+		requireNonNull(termsAgreedAt, "약관 동의 시각");
+		requireNonNull(status, "결제 상태");
+		requireText(productNameSnapshot, MAX_PRODUCT_NAME_LENGTH, "상품명");
+		requireText(termsCode, MAX_TERMS_LENGTH, "약관 코드");
+		requireText(termsVersion, MAX_TERMS_LENGTH, "약관 버전");
+		requireText(idempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH, "멱등 키");
+		if (providerIntentId != null) {
+			requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
+		}
+		if (providerChargeId != null) {
+			requireText(providerChargeId, MAX_PROVIDER_ID_LENGTH, "PG 결제 승인 식별자");
+		}
+		if (failureCode != null) {
+			requireText(failureCode, MAX_FAILURE_CODE_LENGTH, "실패 코드");
+		}
+		if (failureReason != null) {
+			requireText(failureReason, MAX_REASON_LENGTH, "실패 사유");
+		}
+
+		Payment payment =
+				new Payment(
+						paymentUuid,
+						tradeUuid,
+						buyerUuid,
+						productUuid,
+						amount,
+						method,
+						provider,
+						productNameSnapshot,
+						termsCode,
+						termsVersion,
+						termsAgreedAt,
+						idempotencyKey);
+		payment.status = status;
+		payment.providerIntentId = providerIntentId;
+		payment.providerChargeId = providerChargeId;
+		payment.approvedAt = approvedAt;
+		payment.failedAt = failedAt;
+		payment.canceledAt = canceledAt;
+		payment.failureCode = failureCode;
+		payment.failureReason = failureReason;
+		return payment;
+	}
+
 	public Optional<PaymentStatusChange> markProcessing(
 			String providerIntentId, PaymentChangeSource source) {
 		requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
