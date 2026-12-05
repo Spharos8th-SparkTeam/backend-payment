@@ -1,14 +1,17 @@
 package com.spark.backend_payment.adaptor.out.mysql;
 
-import com.spark.backend_payment.adaptor.out.mysql.entity.PaymentEntity;
 import com.spark.backend_payment.adaptor.out.mysql.mapper.PaymentEntityMapper;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentJpaRepository;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentStatusLogJpaRepository;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
+import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.model.Payment;
+import com.spark.backend_payment.domain.model.PaymentStatus;
 import com.spark.backend_payment.domain.model.PaymentStatusChange;
+import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -20,7 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 
-	// MySQL: UNIQUE(idempotency_key) 인덱스명. 추정으로 다른 UNIQUE를 멱등 충돌로 바꾸지 않는다.
+	// MySQL: UNIQUE(idempotency_key) 인덱스명. 다른 UNIQUE와 구분한다.
 	private static final String IDEMPOTENCY_KEY_INDEX = "idempotency_key";
 
 	private final PaymentJpaRepository paymentJpaRepository;
@@ -29,14 +32,56 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 
 	@Override
 	@Transactional
-	public void save(Payment payment) {
-		persist(payment, null);
+	public void insert(Payment payment, PaymentStatusChange statusChange) {
+		if (statusChange.previousStatus() != null) {
+			throw new IllegalArgumentException("신규 결제 저장은 previousStatus가 null이어야 합니다.");
+		}
+		if (payment.getStatus() != statusChange.currentStatus()) {
+			throw new IllegalArgumentException("결제 상태와 이력의 currentStatus가 일치해야 합니다.");
+		}
+		try {
+			paymentJpaRepository.saveAndFlush(paymentEntityMapper.toEntity(payment));
+			paymentStatusLogJpaRepository.saveAndFlush(
+					paymentEntityMapper.toStatusLogEntity(payment.getPaymentUuid(), statusChange));
+		} catch (DataIntegrityViolationException exception) {
+			throw translateIntegrityViolation(exception);
+		}
 	}
 
 	@Override
 	@Transactional
-	public void save(Payment payment, PaymentStatusChange statusChange) {
-		persist(payment, statusChange);
+	public void update(Payment payment, PaymentStatusChange statusChange) {
+		PaymentStatus expectedStatus = Objects.requireNonNull(
+				statusChange.previousStatus(), "상태 갱신은 previousStatus가 필요합니다.");
+		if (payment.getStatus() != statusChange.currentStatus()) {
+			throw new IllegalArgumentException("결제 상태와 이력의 currentStatus가 일치해야 합니다.");
+		}
+
+		try {
+			int updated = paymentJpaRepository.updateResultIfStatusMatches(
+					payment.getPaymentUuid().toString(),
+					expectedStatus,
+					payment.getStatus(),
+					payment.getProviderIntentId(),
+					payment.getProviderChargeId(),
+					payment.getApprovedAt(),
+					payment.getFailedAt(),
+					payment.getCanceledAt(),
+					payment.getFailureCode(),
+					payment.getFailureReason(),
+					Instant.now());
+			if (updated == 0) {
+				throw new ConcurrentPaymentUpdateException(
+						"결제 상태가 변경되어 저장할 수 없습니다. expected="
+								+ expectedStatus
+								+ ", requested="
+								+ payment.getStatus());
+			}
+			paymentStatusLogJpaRepository.saveAndFlush(
+					paymentEntityMapper.toStatusLogEntity(payment.getPaymentUuid(), statusChange));
+		} catch (DataIntegrityViolationException exception) {
+			throw translateIntegrityViolation(exception);
+		}
 	}
 
 	@Override
@@ -71,36 +116,11 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 				.toList();
 	}
 
-	private void persist(Payment payment, PaymentStatusChange statusChange) {
-		try {
-			PaymentEntity entity = paymentJpaRepository
-					.findByPaymentUuid(payment.getPaymentUuid().toString())
-					.map(existing -> {
-						paymentEntityMapper.updatePaymentResult(existing, payment);
-						return existing;
-					})
-					.orElseGet(() -> paymentEntityMapper.toEntity(payment));
-			paymentJpaRepository.saveAndFlush(entity);
-
-			if (statusChange != null) {
-				paymentStatusLogJpaRepository.saveAndFlush(
-						paymentEntityMapper.toStatusLogEntity(payment.getPaymentUuid(), statusChange));
-			}
-		} catch (DataIntegrityViolationException exception) {
-			if (isIdempotencyKeyConstraintViolation(exception)) {
-				throw new IdempotencyKeyConflictException("결제 저장 중 멱등 키 유일성 제약을 위반했습니다.");
-			}
-			throw exception;
+	private static RuntimeException translateIntegrityViolation(
+			DataIntegrityViolationException exception) {
+		if (MysqlDuplicateKeySupport.isViolationOf(exception, IDEMPOTENCY_KEY_INDEX)) {
+			return new IdempotencyKeyConflictException("결제 저장 중 멱등 키 유일성 제약을 위반했습니다.");
 		}
-	}
-
-	private static boolean isIdempotencyKeyConstraintViolation(DataIntegrityViolationException exception) {
-		Throwable cause = exception.getMostSpecificCause();
-		String message = cause.getMessage();
-		if (message == null) {
-			return false;
-		}
-		// 예: Duplicate entry '...' for key 'payment.idempotency_key'
-		return message.contains(IDEMPOTENCY_KEY_INDEX);
+		return exception;
 	}
 }

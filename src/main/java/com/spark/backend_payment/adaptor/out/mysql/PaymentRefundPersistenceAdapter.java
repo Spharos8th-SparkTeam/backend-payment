@@ -1,12 +1,15 @@
 package com.spark.backend_payment.adaptor.out.mysql;
 
-import com.spark.backend_payment.adaptor.out.mysql.entity.PaymentRefundEntity;
 import com.spark.backend_payment.adaptor.out.mysql.mapper.PaymentRefundEntityMapper;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentRefundJpaRepository;
 import com.spark.backend_payment.application.port.out.PaymentRefundRepositoryPort;
+import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.model.PaymentRefund;
+import com.spark.backend_payment.domain.model.RefundStatus;
+import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -26,21 +29,36 @@ public class PaymentRefundPersistenceAdapter implements PaymentRefundRepositoryP
 
 	@Override
 	@Transactional
-	public void save(PaymentRefund refund) {
+	public void insert(PaymentRefund refund) {
 		try {
-			PaymentRefundEntity entity = paymentRefundJpaRepository
-					.findByRefundUuid(refund.getRefundUuid().toString())
-					.map(existing -> {
-						paymentRefundEntityMapper.updateRefundResult(existing, refund);
-						return existing;
-					})
-					.orElseGet(() -> paymentRefundEntityMapper.toEntity(refund));
-			paymentRefundJpaRepository.saveAndFlush(entity);
+			paymentRefundJpaRepository.saveAndFlush(paymentRefundEntityMapper.toEntity(refund));
 		} catch (DataIntegrityViolationException exception) {
-			if (isIdempotencyKeyConstraintViolation(exception)) {
-				throw new IdempotencyKeyConflictException("환불 저장 중 멱등 키 유일성 제약을 위반했습니다.");
+			throw translateIntegrityViolation(exception);
+		}
+	}
+
+	@Override
+	@Transactional
+	public void update(PaymentRefund refund, RefundStatus expectedPreviousStatus) {
+		Objects.requireNonNull(expectedPreviousStatus, "expectedPreviousStatus");
+		try {
+			int updated = paymentRefundJpaRepository.updateResultIfStatusMatches(
+					refund.getRefundUuid().toString(),
+					expectedPreviousStatus,
+					refund.getStatus(),
+					refund.getProviderRefundId(),
+					refund.getFailureReason(),
+					refund.getCompletedAt(),
+					Instant.now());
+			if (updated == 0) {
+				throw new ConcurrentRefundUpdateException(
+						"환불 상태가 변경되어 저장할 수 없습니다. expected="
+								+ expectedPreviousStatus
+								+ ", requested="
+								+ refund.getStatus());
 			}
-			throw exception;
+		} catch (DataIntegrityViolationException exception) {
+			throw translateIntegrityViolation(exception);
 		}
 	}
 
@@ -49,6 +67,14 @@ public class PaymentRefundPersistenceAdapter implements PaymentRefundRepositoryP
 	public Optional<PaymentRefund> findByRefundUuid(UUID refundUuid) {
 		return paymentRefundJpaRepository
 				.findByRefundUuid(refundUuid.toString())
+				.map(paymentRefundEntityMapper::toDomain);
+	}
+
+	@Override
+	@Transactional
+	public Optional<PaymentRefund> findByRefundUuidForUpdate(UUID refundUuid) {
+		return paymentRefundJpaRepository
+				.findByRefundUuidForUpdate(refundUuid.toString())
 				.map(paymentRefundEntityMapper::toDomain);
 	}
 
@@ -68,12 +94,11 @@ public class PaymentRefundPersistenceAdapter implements PaymentRefundRepositoryP
 				.toList();
 	}
 
-	private static boolean isIdempotencyKeyConstraintViolation(DataIntegrityViolationException exception) {
-		Throwable cause = exception.getMostSpecificCause();
-		String message = cause.getMessage();
-		if (message == null) {
-			return false;
+	private static RuntimeException translateIntegrityViolation(
+			DataIntegrityViolationException exception) {
+		if (MysqlDuplicateKeySupport.isViolationOf(exception, IDEMPOTENCY_KEY_INDEX)) {
+			return new IdempotencyKeyConflictException("환불 저장 중 멱등 키 유일성 제약을 위반했습니다.");
 		}
-		return message.contains(IDEMPOTENCY_KEY_INDEX);
+		return exception;
 	}
 }

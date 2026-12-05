@@ -10,6 +10,8 @@ import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentJpaReposito
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentRefundJpaRepository;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentStatusLogJpaRepository;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentWebhookJpaRepository;
+import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
+import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.model.CurrencyCode;
 import com.spark.backend_payment.domain.model.Money;
@@ -68,9 +70,9 @@ class PaymentPersistenceAdapterTest {
 
 	@Test
 	@DisplayName("결제와 상태 변경 이력을 같은 트랜잭션으로 저장한다")
-	void savesPaymentWithStatusLog() {
+	void insertsPaymentWithStatusLog() {
 		Payment.Creation creation = createPayment("idem-save-1");
-		paymentPersistenceAdapter.save(creation.payment(), creation.statusChange());
+		paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
 
 		Optional<Payment> found =
 				paymentPersistenceAdapter.findByPaymentUuid(creation.payment().getPaymentUuid());
@@ -89,7 +91,7 @@ class PaymentPersistenceAdapterTest {
 	@DisplayName("비관적 잠금 조회로 결제를 읽는다")
 	void findsPaymentForUpdate() {
 		Payment.Creation creation = createPayment("idem-lock-1");
-		paymentPersistenceAdapter.save(creation.payment(), creation.statusChange());
+		paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
 
 		Optional<Payment> locked = paymentPersistenceAdapter.findByPaymentUuidForUpdate(
 				creation.payment().getPaymentUuid());
@@ -102,7 +104,7 @@ class PaymentPersistenceAdapterTest {
 	@DisplayName("동일한 멱등 키로 다른 결제를 저장하면 유일성 예외를 변환한다")
 	void rejectsDuplicateIdempotencyKey() {
 		Payment.Creation first = createPayment("idem-dup-1");
-		paymentPersistenceAdapter.save(first.payment(), first.statusChange());
+		paymentPersistenceAdapter.insert(first.payment(), first.statusChange());
 
 		Payment.Creation second = Payment.create(
 				UUID.randomUUID(),
@@ -119,7 +121,7 @@ class PaymentPersistenceAdapterTest {
 				"idem-dup-1",
 				PaymentChangeSource.USER);
 
-		assertThatThrownBy(() -> paymentPersistenceAdapter.save(second.payment(), second.statusChange()))
+		assertThatThrownBy(() -> paymentPersistenceAdapter.insert(second.payment(), second.statusChange()))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
 	}
 
@@ -131,27 +133,20 @@ class PaymentPersistenceAdapterTest {
 		String providerIntentId = "pi_atomic_" + UUID.randomUUID();
 		Payment.Creation creation = createPayment(idempotencyKey);
 		try {
-			paymentPersistenceAdapter.save(creation.payment(), creation.statusChange());
+			paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
 
 			Payment payment = paymentPersistenceAdapter
 					.findByPaymentUuid(creation.payment().getPaymentUuid())
 					.orElseThrow();
-			payment.markProcessing(providerIntentId, PaymentChangeSource.SYSTEM);
-			payment.succeed(
-							"ch_atomic_" + UUID.randomUUID(),
-							payment.getAmount().getAmount(),
-							"USD",
-							PaymentChangeSource.WEBHOOK,
-							Instant.parse("2026-01-01T01:00:00Z"))
-					.orElseThrow();
+			payment.markProcessing(providerIntentId, PaymentChangeSource.SYSTEM).orElseThrow();
 
 			PaymentStatusChange oversizedReason = new PaymentStatusChange(
+					PaymentStatus.READY,
 					PaymentStatus.PROCESSING,
-					PaymentStatus.SUCCEEDED,
-					PaymentChangeSource.WEBHOOK,
+					PaymentChangeSource.SYSTEM,
 					"r".repeat(501));
 
-			assertThatThrownBy(() -> paymentPersistenceAdapter.save(payment, oversizedReason))
+			assertThatThrownBy(() -> paymentPersistenceAdapter.update(payment, oversizedReason))
 					.isInstanceOf(RuntimeException.class);
 
 			Payment reloaded = paymentPersistenceAdapter
@@ -159,13 +154,17 @@ class PaymentPersistenceAdapterTest {
 					.orElseThrow();
 			assertThat(reloaded.getStatus()).isEqualTo(PaymentStatus.READY);
 			assertThat(reloaded.getProviderIntentId()).isNull();
-			assertThat(reloaded.getProviderChargeId()).isNull();
 			assertThat(paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(
 							creation.payment().getPaymentUuid().toString()))
 					.hasSize(1)
 					.first()
 					.extracting(log -> log.getCurrentStatus())
 					.isEqualTo(PaymentStatus.READY);
+			assertThat(paymentJpaRepository.findByPaymentUuid(
+							creation.payment().getPaymentUuid().toString()))
+					.get()
+					.extracting(entity -> entity.getVersion())
+					.isEqualTo(0L);
 		} finally {
 			cleanupCommittedPayment(creation.payment().getPaymentUuid());
 		}
@@ -175,27 +174,26 @@ class PaymentPersistenceAdapterTest {
 	@Transactional(propagation = Propagation.NOT_SUPPORTED)
 	@DisplayName("provider_intent UNIQUE 위반은 멱등 키 충돌로 변환하지 않는다")
 	void doesNotMapProviderIntentConflictToIdempotencyException() {
-		String sharedIntent = "pi_shared_intent_" + UUID.randomUUID();
+		String sharedIntent = "pi_idempotency_key_1_" + UUID.randomUUID();
 		Payment.Creation firstCreation = createPayment("idem-intent-1-" + UUID.randomUUID());
 		Payment.Creation secondCreation = createPayment("idem-intent-2-" + UUID.randomUUID());
 		try {
-			Payment first = firstCreation.payment();
-			first.markProcessing(sharedIntent, PaymentChangeSource.SYSTEM);
-			paymentPersistenceAdapter.save(
-					first,
-					new PaymentStatusChange(
-							PaymentStatus.READY, PaymentStatus.PROCESSING, PaymentChangeSource.SYSTEM, null));
+			paymentPersistenceAdapter.insert(firstCreation.payment(), firstCreation.statusChange());
+			Payment first = paymentPersistenceAdapter
+					.findByPaymentUuid(firstCreation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange firstProcessing =
+					first.markProcessing(sharedIntent, PaymentChangeSource.SYSTEM).orElseThrow();
+			paymentPersistenceAdapter.update(first, firstProcessing);
 
-			Payment second = secondCreation.payment();
-			second.markProcessing(sharedIntent, PaymentChangeSource.SYSTEM);
+			paymentPersistenceAdapter.insert(secondCreation.payment(), secondCreation.statusChange());
+			Payment second = paymentPersistenceAdapter
+					.findByPaymentUuid(secondCreation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange secondProcessing =
+					second.markProcessing(sharedIntent, PaymentChangeSource.SYSTEM).orElseThrow();
 
-			assertThatThrownBy(() -> paymentPersistenceAdapter.save(
-							second,
-							new PaymentStatusChange(
-									PaymentStatus.READY,
-									PaymentStatus.PROCESSING,
-									PaymentChangeSource.SYSTEM,
-									null)))
+			assertThatThrownBy(() -> paymentPersistenceAdapter.update(second, secondProcessing))
 					.isInstanceOf(DataIntegrityViolationException.class)
 					.isNotInstanceOf(IdempotencyKeyConflictException.class);
 		} finally {
@@ -205,13 +203,161 @@ class PaymentPersistenceAdapterTest {
 	}
 
 	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	@DisplayName("오래된 PROCESSING 객체는 확정된 SUCCEEDED 결제를 FAILED로 덮어쓰지 못한다")
+	void rejectsStaleFailedOverwriteAfterSucceeded() {
+		String idempotencyKey = "idem-cas-payment-" + UUID.randomUUID();
+		String providerIntentId = "pi_cas_" + UUID.randomUUID();
+		Payment.Creation creation = createPayment(idempotencyKey);
+		try {
+			paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
+
+			Payment processingPayment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange processingChange = processingPayment
+					.markProcessing(providerIntentId, PaymentChangeSource.SYSTEM)
+					.orElseThrow();
+			paymentPersistenceAdapter.update(processingPayment, processingChange);
+
+			Payment staleProcessing = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			Long versionAfterProcessing = paymentJpaRepository
+					.findByPaymentUuid(creation.payment().getPaymentUuid().toString())
+					.orElseThrow()
+					.getVersion();
+
+			Payment winner = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange succeededChange = winner
+					.succeed(
+							"ch_cas_" + UUID.randomUUID(),
+							winner.getAmount().getAmount(),
+							"USD",
+							PaymentChangeSource.WEBHOOK,
+							Instant.parse("2026-01-01T01:00:00Z"))
+					.orElseThrow();
+			paymentPersistenceAdapter.update(winner, succeededChange);
+
+			Long versionAfterSucceeded = paymentJpaRepository
+					.findByPaymentUuid(creation.payment().getPaymentUuid().toString())
+					.orElseThrow()
+					.getVersion();
+			assertThat(versionAfterSucceeded).isEqualTo(versionAfterProcessing + 1);
+
+			PaymentStatusChange staleFailedChange = staleProcessing
+					.fail("card_declined", "실패", PaymentChangeSource.WEBHOOK, Instant.parse("2026-01-01T02:00:00Z"))
+					.orElseThrow();
+
+			assertThatThrownBy(() -> paymentPersistenceAdapter.update(staleProcessing, staleFailedChange))
+					.isInstanceOf(ConcurrentPaymentUpdateException.class);
+
+			Payment reloaded = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			assertThat(reloaded.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+			assertThat(reloaded.getFailureCode()).isNull();
+			assertThat(paymentJpaRepository.findByPaymentUuid(
+							creation.payment().getPaymentUuid().toString()))
+					.get()
+					.extracting(entity -> entity.getVersion())
+					.isEqualTo(versionAfterSucceeded);
+			assertThat(paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(
+							creation.payment().getPaymentUuid().toString()))
+					.extracting(log -> log.getCurrentStatus())
+					.containsExactly(PaymentStatus.READY, PaymentStatus.PROCESSING, PaymentStatus.SUCCEEDED)
+					.doesNotContain(PaymentStatus.FAILED);
+		} finally {
+			cleanupCommittedPayment(creation.payment().getPaymentUuid());
+		}
+	}
+
+	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	@DisplayName("오래된 PROCESSING 환불 객체는 확정된 SUCCEEDED 환불을 FAILED로 덮어쓰지 못한다")
+	void rejectsStaleFailedOverwriteAfterRefundSucceeded() {
+		String paymentKey = "idem-cas-refund-pay-" + UUID.randomUUID();
+		String refundKey = "idem-cas-refund-" + UUID.randomUUID();
+		String providerIntentId = "pi_cas_refund_" + UUID.randomUUID();
+		String providerRefundId = "re_cas_" + UUID.randomUUID();
+		Payment.Creation creation = createPayment(paymentKey);
+		UUID refundUuid = UUID.randomUUID();
+		try {
+			paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
+			Payment payment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange processing =
+					payment.markProcessing(providerIntentId, PaymentChangeSource.SYSTEM).orElseThrow();
+			paymentPersistenceAdapter.update(payment, processing);
+			payment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange succeeded = payment
+					.succeed(
+							"ch_cas_refund_" + UUID.randomUUID(),
+							payment.getAmount().getAmount(),
+							"USD",
+							PaymentChangeSource.WEBHOOK,
+							Instant.parse("2026-01-01T01:00:00Z"))
+					.orElseThrow();
+			paymentPersistenceAdapter.update(payment, succeeded);
+
+			payment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentRefund refund = PaymentRefund.request(refundUuid, payment, "단순 변심", refundKey);
+			paymentRefundPersistenceAdapter.insert(refund);
+
+			PaymentRefund processingRefund = paymentRefundPersistenceAdapter
+					.findByRefundUuid(refundUuid)
+					.orElseThrow();
+			processingRefund.markProcessing(providerRefundId);
+			paymentRefundPersistenceAdapter.update(processingRefund, RefundStatus.READY);
+
+			PaymentRefund staleProcessing = paymentRefundPersistenceAdapter
+					.findByRefundUuid(refundUuid)
+					.orElseThrow();
+
+			PaymentRefund winner = paymentRefundPersistenceAdapter
+					.findByRefundUuid(refundUuid)
+					.orElseThrow();
+			winner.succeed(
+					providerRefundId,
+					winner.getAmount().getAmount(),
+					"USD",
+					Instant.parse("2026-01-01T02:00:00Z"));
+			paymentRefundPersistenceAdapter.update(winner, RefundStatus.PROCESSING);
+
+			staleProcessing.fail("환불 실패");
+			assertThatThrownBy(
+							() -> paymentRefundPersistenceAdapter.update(staleProcessing, RefundStatus.PROCESSING))
+					.isInstanceOf(ConcurrentRefundUpdateException.class);
+
+			PaymentRefund reloaded = paymentRefundPersistenceAdapter
+					.findByRefundUuid(refundUuid)
+					.orElseThrow();
+			assertThat(reloaded.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
+			assertThat(reloaded.getFailureReason()).isNull();
+		} finally {
+			cleanupCommittedRefund(refundUuid);
+			cleanupCommittedPayment(creation.payment().getPaymentUuid());
+		}
+	}
+
+	@Test
 	@DisplayName("환불을 저장하고 결제 UUID로 조회한다")
-	void savesAndFindsRefund() {
+	void insertsAndFindsRefund() {
 		Payment.Creation creation = createPayment("idem-refund-1");
 		Payment payment = creation.payment();
-		paymentPersistenceAdapter.save(payment, creation.statusChange());
+		paymentPersistenceAdapter.insert(payment, creation.statusChange());
 
-		payment.markProcessing("pi_refund_1", PaymentChangeSource.SYSTEM);
+		PaymentStatusChange processing =
+				payment.markProcessing("pi_refund_1", PaymentChangeSource.SYSTEM).orElseThrow();
+		paymentPersistenceAdapter.update(payment, processing);
+
 		PaymentStatusChange succeeded = payment
 				.succeed(
 						"ch_refund_1",
@@ -220,11 +366,11 @@ class PaymentPersistenceAdapterTest {
 						PaymentChangeSource.WEBHOOK,
 						Instant.parse("2026-01-01T01:00:00Z"))
 				.orElseThrow();
-		paymentPersistenceAdapter.save(payment, succeeded);
+		paymentPersistenceAdapter.update(payment, succeeded);
 
 		PaymentRefund refund =
 				PaymentRefund.request(UUID.randomUUID(), payment, "단순 변심", "refund-idem-save-1");
-		paymentRefundPersistenceAdapter.save(refund);
+		paymentRefundPersistenceAdapter.insert(refund);
 
 		assertThat(paymentRefundPersistenceAdapter.findByPaymentUuid(payment.getPaymentUuid()))
 				.hasSize(1)
@@ -254,10 +400,19 @@ class PaymentPersistenceAdapterTest {
 
 	private void cleanupCommittedPayment(UUID paymentUuid) {
 		String uuid = paymentUuid.toString();
-		paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(uuid).forEach(paymentStatusLogJpaRepository::delete);
+		paymentStatusLogJpaRepository
+				.findByPaymentUuidOrderByCreatedAtAsc(uuid)
+				.forEach(paymentStatusLogJpaRepository::delete);
 		paymentJpaRepository.findByPaymentUuid(uuid).ifPresent(paymentJpaRepository::delete);
 		paymentJpaRepository.flush();
 		paymentStatusLogJpaRepository.flush();
+	}
+
+	private void cleanupCommittedRefund(UUID refundUuid) {
+		paymentRefundJpaRepository
+				.findByRefundUuid(refundUuid.toString())
+				.ifPresent(paymentRefundJpaRepository::delete);
+		paymentRefundJpaRepository.flush();
 	}
 
 	private static Payment.Creation createPayment(String idempotencyKey) {

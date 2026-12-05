@@ -2,6 +2,8 @@ package com.spark.backend_payment.adaptor.in.web.exception;
 
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.error.ErrorResponseDTO;
+import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
+import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
 import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
 import com.spark.backend_payment.domain.exception.PaymentDomainException;
@@ -27,6 +29,12 @@ public class PaymentDomainExceptionHandler {
 	public ResponseEntity<ErrorResponseDTO> handleInvalidTransition(
 			InvalidPaymentStateTransitionException exception) {
 		log.warn("결제 상태 전이 거절");
+		return buildErrorResponse(ErrorCode.INVALID_PAYMENT_STATE);
+	}
+
+	@ExceptionHandler({ConcurrentPaymentUpdateException.class, ConcurrentRefundUpdateException.class})
+	public ResponseEntity<ErrorResponseDTO> handleConcurrentUpdate(PaymentDomainException exception) {
+		log.warn("결제/환불 동시 갱신 충돌. type={}", exception.getClass().getSimpleName());
 		return buildErrorResponse(ErrorCode.INVALID_PAYMENT_STATE);
 	}
 

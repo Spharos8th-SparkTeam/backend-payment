@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.error.ErrorResponseDTO;
+import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.InvalidMoneyException;
 import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
@@ -35,6 +36,15 @@ class PaymentDomainExceptionHandlerTest {
 	void invalidPaymentStateMapsToDedicatedErrorCode() {
 		ResponseEntity<ErrorResponseDTO> response = handler.handleInvalidTransition(
 				new InvalidPaymentStateTransitionException("invalid transition"));
+
+		assertErrorResponse(response, ErrorCode.INVALID_PAYMENT_STATE, 409);
+	}
+
+	@Test
+	@DisplayName("동시 상태 갱신 충돌은 INVALID_PAYMENT_STATE로 매핑한다")
+	void concurrentPaymentUpdateMapsToInvalidPaymentState() {
+		ResponseEntity<ErrorResponseDTO> response = handler.handleConcurrentUpdate(
+				new ConcurrentPaymentUpdateException("concurrent update"));
 
 		assertErrorResponse(response, ErrorCode.INVALID_PAYMENT_STATE, 409);
 	}
