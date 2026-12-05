@@ -3,6 +3,9 @@ package com.spark.backend_payment.common.support;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.response.ApiResponse;
+import com.spark.backend_payment.domain.exception.InvalidMoneyException;
+import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
+import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import java.util.Map;
@@ -68,6 +71,21 @@ public class CommonExceptionTestController {
     @GetMapping("/unexpected")
     public ApiResponse<Void> unexpected() {
         throw new IllegalStateException("DB connection failed: password=secret-value");
+    }
+
+    @GetMapping("/payment-amount-mismatch")
+    public ApiResponse<Void> paymentAmountMismatch() {
+        throw new PaymentAmountMismatchException("PG 결제 금액이 요청 금액과 일치하지 않습니다.");
+    }
+
+    @GetMapping("/invalid-payment-state")
+    public ApiResponse<Void> invalidPaymentState() {
+        throw new InvalidPaymentStateTransitionException("허용되지 않은 결제 상태 변경입니다.");
+    }
+
+    @GetMapping("/payment-domain-exception")
+    public ApiResponse<Void> paymentDomainException() {
+        throw new InvalidMoneyException("금액이 올바르지 않습니다.");
     }
 
     // 경로 템플릿 변수명과 @PathVariable 이름이 달라 선언 오류(500)를 유도한다.

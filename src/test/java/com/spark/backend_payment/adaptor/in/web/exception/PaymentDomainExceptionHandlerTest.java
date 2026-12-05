@@ -1,0 +1,60 @@
+package com.spark.backend_payment.adaptor.in.web.exception;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.common.error.ErrorResponseDTO;
+import com.spark.backend_payment.domain.exception.InvalidMoneyException;
+import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
+import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.ResponseEntity;
+
+class PaymentDomainExceptionHandlerTest {
+
+	private PaymentDomainExceptionHandler handler;
+
+	@BeforeEach
+	void setUp() {
+		handler = new PaymentDomainExceptionHandler();
+	}
+
+	@Test
+	@DisplayName("결제 금액 불일치는 PAYMENT_AMOUNT_MISMATCH로 매핑한다")
+	void paymentAmountMismatchMapsToDedicatedErrorCode() {
+		ResponseEntity<ErrorResponseDTO> response = handler.handleAmountMismatch(
+				new PaymentAmountMismatchException("amount mismatch"));
+
+		assertErrorResponse(response, ErrorCode.PAYMENT_AMOUNT_MISMATCH, 400);
+	}
+
+	@Test
+	@DisplayName("결제 상태 전이 거절은 INVALID_PAYMENT_STATE로 매핑한다")
+	void invalidPaymentStateMapsToDedicatedErrorCode() {
+		ResponseEntity<ErrorResponseDTO> response = handler.handleInvalidTransition(
+				new InvalidPaymentStateTransitionException("invalid transition"));
+
+		assertErrorResponse(response, ErrorCode.INVALID_PAYMENT_STATE, 409);
+	}
+
+	@Test
+	@DisplayName("그 외 결제 도메인 예외는 INVALID_PAYMENT_REQUEST로 매핑한다")
+	void otherPaymentDomainExceptionMapsToInvalidPaymentRequest() {
+		ResponseEntity<ErrorResponseDTO> response =
+				handler.handleDomain(new InvalidMoneyException("invalid money"));
+
+		assertErrorResponse(response, ErrorCode.INVALID_PAYMENT_REQUEST, 400);
+	}
+
+	private void assertErrorResponse(
+			ResponseEntity<ErrorResponseDTO> response, ErrorCode errorCode, int httpStatus) {
+		assertThat(response.getStatusCode().value()).isEqualTo(httpStatus);
+		assertThat(response.getBody()).isNotNull();
+		assertThat(response.getBody().getStatus()).isEqualTo(httpStatus);
+		assertThat(response.getBody().getCode()).isEqualTo(errorCode.getCode());
+		assertThat(response.getBody().getMessage()).isEqualTo(errorCode.getMessage());
+		assertThat(response.getBody().getTimestamp()).isNotNull();
+	}
+}
