@@ -1,0 +1,139 @@
+package com.spark.backend_payment.adaptor.in.web.controller;
+
+import static org.hamcrest.Matchers.matchesPattern;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.spark.backend_payment.adaptor.in.web.exception.PaymentDomainExceptionHandler;
+import com.spark.backend_payment.application.port.in.GetPaymentDetailUseCase;
+import com.spark.backend_payment.application.port.in.PaymentDetailResult;
+import com.spark.backend_payment.common.error.BusinessException;
+import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.common.error.GlobalExceptionHandler;
+import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+@ExtendWith(MockitoExtension.class)
+class PaymentControllerTest {
+
+	private static final String TIMESTAMP_PATTERN = "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}";
+	private static final UUID PAYMENT_UUID = UUID.fromString("11111111-1111-1111-1111-111111111111");
+	private static final UUID MEMBER_UUID = UUID.fromString("33333333-3333-3333-3333-333333333333");
+
+	@Mock
+	private GetPaymentDetailUseCase getPaymentDetailUseCase;
+
+	private MockMvc mockMvc;
+
+	@BeforeEach
+	void setUp() {
+		mockMvc = MockMvcBuilders.standaloneSetup(new PaymentController(getPaymentDetailUseCase))
+				.setControllerAdvice(new GlobalExceptionHandler(), new PaymentDomainExceptionHandler())
+				.setMessageConverters(new JacksonJsonHttpMessageConverter())
+				.build();
+	}
+
+	@Test
+	@DisplayName("정상 조회 시 ApiResponse로 결제 상세를 반환한다")
+	void returnsWrappedPaymentDetail() throws Exception {
+		when(getPaymentDetailUseCase.getPaymentDetail(eq(PAYMENT_UUID), eq(MEMBER_UUID), any(Instant.class)))
+				.thenReturn(sampleResult());
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
+						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.success").value(true))
+				.andExpect(jsonPath("$.timestamp").value(matchesPattern(TIMESTAMP_PATTERN)))
+				.andExpect(jsonPath("$.data.paymentUuid").value(PAYMENT_UUID.toString()))
+				.andExpect(jsonPath("$.data.productName").value("상품"))
+				.andExpect(jsonPath("$.data.amount").value(25.00))
+				.andExpect(jsonPath("$.data.currencyCode").value("USD"))
+				.andExpect(jsonPath("$.data.methodCode").value("CARD"))
+				.andExpect(jsonPath("$.data.status").value("SUCCEEDED"))
+				.andExpect(jsonPath("$.data.providerIntentId").doesNotExist())
+				.andExpect(jsonPath("$.data.clientSecret").doesNotExist());
+	}
+
+	@Test
+	@DisplayName("존재하지 않는 결제는 NOT_FOUND를 반환한다")
+	void missingPaymentReturnsNotFound() throws Exception {
+		when(getPaymentDetailUseCase.getPaymentDetail(eq(PAYMENT_UUID), eq(MEMBER_UUID), any(Instant.class)))
+				.thenThrow(new BusinessException(ErrorCode.NOT_FOUND));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
+						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.code").value(ErrorCode.NOT_FOUND.getCode()))
+				.andExpect(jsonPath("$.message").value(ErrorCode.NOT_FOUND.getMessage()));
+	}
+
+	@Test
+	@DisplayName("다른 회원 결제 조회는 403을 반환한다")
+	void accessDeniedReturnsForbidden() throws Exception {
+		when(getPaymentDetailUseCase.getPaymentDetail(eq(PAYMENT_UUID), eq(MEMBER_UUID), any(Instant.class)))
+				.thenThrow(new PaymentAccessDeniedException("denied"));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
+						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isForbidden())
+				.andExpect(jsonPath("$.code").value(ErrorCode.PAYMENT_ACCESS_DENIED.getCode()))
+				.andExpect(jsonPath("$.message").value(ErrorCode.PAYMENT_ACCESS_DENIED.getMessage()));
+	}
+
+	@Test
+	@DisplayName("필수 헤더가 없으면 400을 반환한다")
+	void missingMemberHeaderReturnsBadRequest() throws Exception {
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.code").value(ErrorCode.BUSINESS_MALFORMED_DATA.getCode()));
+	}
+
+	@Test
+	@DisplayName("잘못된 결제 UUID는 400을 반환한다")
+	void invalidPaymentUuidReturnsBadRequest() throws Exception {
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", "not-a-uuid")
+						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.code").value(ErrorCode.INVALID_REQUEST.getCode()));
+	}
+
+	@Test
+	@DisplayName("잘못된 회원 UUID 헤더는 400을 반환한다")
+	void invalidMemberUuidReturnsBadRequest() throws Exception {
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
+						.header(PaymentController.MEMBER_UUID_HEADER, "not-a-uuid"))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.code").value(ErrorCode.INVALID_REQUEST.getCode()));
+	}
+
+	private static PaymentDetailResult sampleResult() {
+		return new PaymentDetailResult(
+				PAYMENT_UUID,
+				UUID.fromString("22222222-2222-2222-2222-222222222222"),
+				UUID.fromString("44444444-4444-4444-4444-444444444444"),
+				"상품",
+				new BigDecimal("25.00"),
+				"USD",
+				"CARD",
+				"SUCCEEDED",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				Instant.parse("2026-01-01T00:01:00Z"),
+				null,
+				null);
+	}
+}

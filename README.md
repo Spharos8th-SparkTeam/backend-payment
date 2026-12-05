@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다. Kafka는 사용하지 않는다.
 
-현재는 도메인 모델, 도메인 예외 HTTP 매핑, MySQL 영속성 Adapter(Port)까지 구현된 상태다. PG 연동, Application UseCase, Outbox 이벤트 전달은 아직 포함하지 않는다.
+현재는 도메인·영속성·결제 상세 조회 UseCase까지 구현된 상태다. 결제 생성/승인/취소/환불, PG 연동, Outbox 이벤트 전달은 아직 포함하지 않는다.
 
 ## 주요 기능
 
@@ -11,8 +11,9 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다. Kafka는 사용하지
 - MySQL(JPA) 영속성 (`ddl-auto: validate`)
 - 결제·환불 도메인 및 상태 전이
 - 결제·환불 Outbound Port / MySQL Adapter (상태 CAS, 멱등 키 충돌 변환)
+- 결제 상세 조회 API (`GET /api/v1/payments/{paymentUuid}`)
 - 도메인 예외 → HTTP 응답 매핑
-- SpringDoc OpenAPI
+- SpringDoc OpenAPI (JWT Bearer)
 - Actuator / Prometheus 메트릭 노출 준비
 - OpenFeign 의존성 준비 (실제 호출 코드 없음)
 
@@ -39,8 +40,8 @@ backend-payment/
 │   └── payment-current.sql          # 공식 스키마 (payment / payment_test 공통)
 ├── src/main/java/com/spark/backend_payment/
 │   ├── BackendPaymentApplication.java
-│   ├── adaptor/                     # in(web), out(mysql)
-│   ├── application/port/out/
+│   ├── adaptor/                     # in(web controller/response), out(mysql)
+│   ├── application/                 # port.in · port.out · service
 │   ├── common/                      # error, response
 │   ├── config/OpenApiConfig.java
 │   └── domain/                      # model, exception
@@ -119,6 +120,15 @@ mysql -u payment_user -p payment_test < docs/database/payment-current.sql
 
 JPA는 `ddl-auto: validate`만 사용한다. 스키마는 위 SQL로 수동 적용한다.
 
+## 결제 상세 조회
+
+- Method / Path: `GET /api/v1/payments/{paymentUuid}`
+- Header: `X-Member-UUID` (Gateway가 인증 후 전달. 로컬 직접 호출 시 위조 가능)
+- 응답: `ApiResponse`로 감싼 결제 상세 (`providerIntentId`, `clientSecret` 등 PG 민감정보 미포함)
+- 권한: 결제 `buyerUuid`와 헤더 회원 UUID가 일치해야 한다. 불일치 시 HTTP 403
+- 보존 조회: `createdAt` 기준 5년 초과 시 HTTP 404. 삭제·파기 정책은 미구현
+- `refundedAt`: 성공 환불(`payment_refund.status=SUCCEEDED`)의 `completedAt`
+
 ## 영속성 테스트
 
 1. `payment_test`에 공식 SQL을 적용한다.
@@ -130,13 +140,23 @@ JPA는 `ddl-auto: validate`만 사용한다. 스키마는 위 SQL로 수동 적�
 ./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.mapper
 ```
 
+## 결제 상세 조회 테스트
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.GetPaymentDetailServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.exception.PaymentDomainExceptionHandlerTest
+./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
+./gradlew test --tests com.spark.backend_payment.common.error.ErrorCodeTest
+```
+
 ## 검증
 
 - Config: `curl http://localhost:8888/backend-payment/local`
 - Eureka: `http://localhost:8761`
 - Health: `http://localhost:{port}/actuator/health`
 - Prometheus: `http://localhost:{port}/actuator/prometheus`
-- Swagger UI: `http://localhost:{port}/swagger-ui.html`
+- Swagger UI: `http://localhost:{port}/swagger-ui.html` (Authorize에 accessToken만 입력)
 - API Docs: `http://localhost:{port}/v3/api-docs`
 - Gateway Swagger: `http://localhost:8000/index.html` (서비스 등록 후)
 

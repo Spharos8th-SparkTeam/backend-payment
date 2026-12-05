@@ -18,7 +18,7 @@ public enum ErrorCode {
     // 인증 관련 코드는 Security 연동 시 추가한다.
 
     // HTTP 403 Forbidden (4300~4399)
-    // 인가 관련 코드는 Security 연동 시 추가한다.
+    PAYMENT_ACCESS_DENIED(403, 4300, "해당 결제에 접근할 수 없습니다."),
 
     // HTTP 404 Not Found (4400~4499)
     NOT_FOUND(404, 4400, "요청한 리소스를 찾을 수 없습니다."),

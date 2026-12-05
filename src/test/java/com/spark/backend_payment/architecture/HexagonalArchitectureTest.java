@@ -168,8 +168,7 @@ class HexagonalArchitectureTest {
                         .resideInAPackage("..adaptor.in.web.controller..")
                         .should()
                         .dependOnClassesThat()
-                        .resideInAPackage("..application.service..")
-                        .allowEmptyShould(true);
+                        .resideInAPackage("..application.service..");
 
                 rule.check(classes);
         }
@@ -186,8 +185,7 @@ class HexagonalArchitectureTest {
                                         "..application.port.out..",
                                         "org.springframework.data..",
                                         "jakarta.persistence..",
-                                        "javax.persistence..")
-                        .allowEmptyShould(true);
+                                        "javax.persistence..");
 
                 rule.check(classes);
         }
