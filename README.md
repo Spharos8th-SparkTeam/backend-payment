@@ -1,12 +1,17 @@
 # backend-payment
 
-ReSpark 중고거래 플랫폼의 MSA 결제 서비스다. 현재는 기본 개발 환경 구성 단계이며, 실제 결제 기능은 포함하지 않는다. Kafka는 사용하지 않는다.
+ReSpark 중고거래 플랫폼의 MSA 결제 서비스다. Kafka는 사용하지 않는다.
+
+현재는 도메인 모델, 도메인 예외 HTTP 매핑, MySQL 영속성 Adapter(Port)까지 구현된 상태다. PG 연동, Application UseCase, Outbox 이벤트 전달은 아직 포함하지 않는다.
 
 ## 주요 기능
 
 - Spring Cloud Config Client 연동
 - Eureka 서비스 등록
-- MySQL(JPA) 접속 준비
+- MySQL(JPA) 영속성 (`ddl-auto: validate`)
+- 결제·환불 도메인 및 상태 전이
+- 결제·환불 Outbound Port / MySQL Adapter (상태 CAS, 멱등 키 충돌 변환)
+- 도메인 예외 → HTTP 응답 매핑
 - SpringDoc OpenAPI
 - Actuator / Prometheus 메트릭 노출 준비
 - OpenFeign 의존성 준비 (실제 호출 코드 없음)
@@ -30,12 +35,19 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다. 현재는 기본 개�
 
 ```
 backend-payment/
+├── docs/database/
+│   └── payment-current.sql          # 공식 스키마 (payment / payment_test 공통)
 ├── src/main/java/com/spark/backend_payment/
 │   ├── BackendPaymentApplication.java
-│   └── config/OpenApiConfig.java
-├── src/main/resources/application.yaml
+│   ├── adaptor/                     # in(web), out(mysql)
+│   ├── application/port/out/
+│   ├── common/                      # error, response
+│   ├── config/OpenApiConfig.java
+│   └── domain/                      # model, exception
+├── src/main/resources/application.yml
+├── src/test/resources/application-test.yml
 ├── .env.example
-├── payment-hom.local.yml.example
+├── payment-home.local.yml.example
 └── build.gradle
 ```
 
@@ -48,20 +60,21 @@ backend-payment/
 | `SPRING_PROFILES_ACTIVE` | `local` / `dev` / `prod` |
 | `CONFIG_SERVER_URL` | Config Server 주소. 기본 `http://localhost:8888` |
 | `EUREKA_URL` | Eureka `defaultZone` (Config의 공통 프로파일에서 참조) |
-| `DB_URL` | MySQL JDBC URL |
-| `DB_USERNAME` | DB 사용자 |
+| `DB_URL` | 로컬 실행용 MySQL JDBC URL (`payment` 스키마) |
+| `DB_USERNAME` | DB 사용자 (예: `payment_user`) |
 | `DB_PASSWORD` | DB 비밀번호 |
+| `PAYMENT_TEST_DB_URL` | 영속성 테스트용 JDBC URL. 미설정 시 `jdbc:mysql://localhost:3306/payment_test?...` |
 
 ### 집(홈) 로컬 오버라이드
 
-주말 집 PC처럼 Docker 없이 `localhost`로 붙는 환경은 `payment-hom.local.yml.example`을 `payment-hom.local.yml`로 복사해 사용한다. 이 파일은 `.gitignore`에 포함된다.
+주말 집 PC처럼 Docker 없이 `localhost`로 붙는 환경은 `payment-home.local.yml.example`을 `payment-home.local.yml`로 복사해 사용한다. 이 파일은 `.gitignore`에 포함된다.
 
 ## 실행 방법
 
 1. Config Server, Eureka, MySQL을 준비한다.
 2. `.env.example`을 `.env`로 복사하고 값을 채운다.
-3. 집 환경이면 `payment-hom.local.yml`을 준비한다.
-4. MySQL에 `payment` 스키마와 계정을 만든다 (아래 SQL 예시).
+3. 집 환경이면 `payment-home.local.yml`을 준비한다.
+4. MySQL에 `payment` 스키마·계정·공식 SQL을 적용한다 (아래 절).
 5. 실행:
 
 ```
@@ -75,6 +88,47 @@ gradlew.bat bootRun
 ```
 
 포트는 Config의 `server.port: 0`으로 동적 할당된다. 실제 포트는 기동 로그 또는 Eureka 콘솔에서 확인한다.
+
+## MySQL 준비
+
+사용자가 직접 실행한다. 공식 스키마는 `docs/database/payment-current.sql`이다. 파일에 `CREATE DATABASE` / `USE`가 없으므로, 접속한 DB(`payment` 또는 `payment_test`)에 테이블이 생성된다.
+
+### 1. 데이터베이스·계정
+
+```sql
+CREATE DATABASE IF NOT EXISTS payment
+  DEFAULT CHARACTER SET utf8mb4
+  DEFAULT COLLATE utf8mb4_unicode_ci;
+
+CREATE DATABASE IF NOT EXISTS payment_test
+  DEFAULT CHARACTER SET utf8mb4
+  DEFAULT COLLATE utf8mb4_unicode_ci;
+
+CREATE USER IF NOT EXISTS 'payment_user'@'localhost' IDENTIFIED BY 'your_password';
+GRANT ALL PRIVILEGES ON payment.* TO 'payment_user'@'localhost';
+GRANT ALL PRIVILEGES ON payment_test.* TO 'payment_user'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+### 2. 스키마 SQL 적용
+
+```bash
+mysql -u payment_user -p payment < docs/database/payment-current.sql
+mysql -u payment_user -p payment_test < docs/database/payment-current.sql
+```
+
+JPA는 `ddl-auto: validate`만 사용한다. 스키마는 위 SQL로 수동 적용한다.
+
+## 영속성 테스트
+
+1. `payment_test`에 공식 SQL을 적용한다.
+2. `.env`에 `DB_USERNAME` / `DB_PASSWORD`를 설정한다. 필요 시 `PAYMENT_TEST_DB_URL`을 지정한다.
+3. 테스트 실행:
+
+```bash
+./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.PaymentPersistenceAdapterTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.mapper
+```
 
 ## 검증
 
@@ -91,20 +145,6 @@ gradlew.bat bootRun
 ```
 ./gradlew spotlessApply
 ./gradlew spotlessCheck
-```
-
-## MySQL 준비 예시
-
-사용자가 직접 실행한다.
-
-```sql
-CREATE DATABASE IF NOT EXISTS payment
-  DEFAULT CHARACTER SET utf8mb4
-  DEFAULT COLLATE utf8mb4_unicode_ci;
-
-CREATE USER IF NOT EXISTS 'payment_user'@'localhost' IDENTIFIED BY 'your_password';
-GRANT ALL PRIVILEGES ON payment.* TO 'payment_user'@'localhost';
-FLUSH PRIVILEGES;
 ```
 
 ## 협업
