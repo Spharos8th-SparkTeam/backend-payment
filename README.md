@@ -1,6 +1,6 @@
 # backend-payment
 
-ReSpark 중고거래 플랫폼의 MSA 결제 서비스다. Kafka는 사용하지 않는다.
+ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
 현재는 도메인·영속성·결제 상세 조회 UseCase까지 구현된 상태다. 결제 생성/승인/취소/환불, PG 연동, Outbox 이벤트 전달은 아직 포함하지 않는다.
 
