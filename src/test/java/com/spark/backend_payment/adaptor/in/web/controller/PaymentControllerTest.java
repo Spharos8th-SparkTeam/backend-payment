@@ -3,11 +3,14 @@ package com.spark.backend_payment.adaptor.in.web.controller;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.spark.backend_payment.adaptor.in.web.auth.LoginMember;
 import com.spark.backend_payment.adaptor.in.web.exception.PaymentDomainExceptionHandler;
 import com.spark.backend_payment.application.port.in.GetPaymentDetailUseCase;
 import com.spark.backend_payment.application.port.in.PaymentDetailResult;
@@ -38,24 +41,29 @@ class PaymentControllerTest {
 	@Mock
 	private GetPaymentDetailUseCase getPaymentDetailUseCase;
 
+	@Mock
+	private LoginMember loginMember;
+
 	private MockMvc mockMvc;
 
 	@BeforeEach
 	void setUp() {
-		mockMvc = MockMvcBuilders.standaloneSetup(new PaymentController(getPaymentDetailUseCase))
+		mockMvc = MockMvcBuilders.standaloneSetup(
+						new PaymentController(getPaymentDetailUseCase, loginMember))
 				.setControllerAdvice(new GlobalExceptionHandler(), new PaymentDomainExceptionHandler())
 				.setMessageConverters(new JacksonJsonHttpMessageConverter())
 				.build();
 	}
 
 	@Test
-	@DisplayName("정상 조회 시 ApiResponse로 결제 상세를 반환한다")
+	@DisplayName("정상 인증 후 ApiResponse로 결제 상세를 반환한다")
 	void returnsWrappedPaymentDetail() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
 		when(getPaymentDetailUseCase.getPaymentDetail(eq(PAYMENT_UUID), eq(MEMBER_UUID), any(Instant.class)))
 				.thenReturn(sampleResult());
 
 		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
-						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.success").value(true))
 				.andExpect(jsonPath("$.timestamp").value(matchesPattern(TIMESTAMP_PATTERN)))
@@ -72,53 +80,92 @@ class PaymentControllerTest {
 	@Test
 	@DisplayName("존재하지 않는 결제는 NOT_FOUND를 반환한다")
 	void missingPaymentReturnsNotFound() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
 		when(getPaymentDetailUseCase.getPaymentDetail(eq(PAYMENT_UUID), eq(MEMBER_UUID), any(Instant.class)))
 				.thenThrow(new BusinessException(ErrorCode.NOT_FOUND));
 
 		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
-						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
 				.andExpect(status().isNotFound())
 				.andExpect(jsonPath("$.code").value(ErrorCode.NOT_FOUND.getCode()))
 				.andExpect(jsonPath("$.message").value(ErrorCode.NOT_FOUND.getMessage()));
 	}
 
 	@Test
-	@DisplayName("다른 회원 결제 조회는 403을 반환한다")
+	@DisplayName("다른 회원 결제 조회는 PAYMENT_ACCESS_DENIED를 반환한다")
 	void accessDeniedReturnsForbidden() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
 		when(getPaymentDetailUseCase.getPaymentDetail(eq(PAYMENT_UUID), eq(MEMBER_UUID), any(Instant.class)))
 				.thenThrow(new PaymentAccessDeniedException("denied"));
 
 		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
-						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
 				.andExpect(status().isForbidden())
 				.andExpect(jsonPath("$.code").value(ErrorCode.PAYMENT_ACCESS_DENIED.getCode()))
 				.andExpect(jsonPath("$.message").value(ErrorCode.PAYMENT_ACCESS_DENIED.getMessage()));
 	}
 
 	@Test
-	@DisplayName("필수 헤더가 없으면 400을 반환한다")
+	@DisplayName("내부 인증 실패 시 UseCase를 호출하지 않고 UNAUTHORIZED를 반환한다")
+	void unauthorizedDoesNotCallUseCase() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID))
+				.thenThrow(new BusinessException(ErrorCode.UNAUTHORIZED));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isUnauthorized())
+				.andExpect(jsonPath("$.code").value(ErrorCode.UNAUTHORIZED.getCode()));
+
+		verify(getPaymentDetailUseCase, never()).getPaymentDetail(any(), any(), any());
+	}
+
+	@Test
+	@DisplayName("헤더 UUID와 내부 토큰 불일치 시 UseCase를 호출하지 않고 FORBIDDEN을 반환한다")
+	void forbiddenDoesNotCallUseCase() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID))
+				.thenThrow(new BusinessException(ErrorCode.FORBIDDEN));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isForbidden())
+				.andExpect(jsonPath("$.code").value(ErrorCode.FORBIDDEN.getCode()));
+
+		verify(getPaymentDetailUseCase, never()).getPaymentDetail(any(), any(), any());
+	}
+
+	@Test
+	@DisplayName("필수 회원 UUID 헤더가 없으면 400을 반환한다")
 	void missingMemberHeaderReturnsBadRequest() throws Exception {
 		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID))
 				.andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.code").value(ErrorCode.BUSINESS_MALFORMED_DATA.getCode()));
+
+		verify(loginMember, never()).requireMatching(any());
+		verify(getPaymentDetailUseCase, never()).getPaymentDetail(any(), any(), any());
 	}
 
 	@Test
 	@DisplayName("잘못된 결제 UUID는 400을 반환한다")
 	void invalidPaymentUuidReturnsBadRequest() throws Exception {
 		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", "not-a-uuid")
-						.header(PaymentController.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
 				.andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.code").value(ErrorCode.INVALID_REQUEST.getCode()));
+
+		verify(loginMember, never()).requireMatching(any());
+		verify(getPaymentDetailUseCase, never()).getPaymentDetail(any(), any(), any());
 	}
 
 	@Test
 	@DisplayName("잘못된 회원 UUID 헤더는 400을 반환한다")
 	void invalidMemberUuidReturnsBadRequest() throws Exception {
 		mockMvc.perform(get("/api/v1/payments/{paymentUuid}", PAYMENT_UUID)
-						.header(PaymentController.MEMBER_UUID_HEADER, "not-a-uuid"))
+						.header(LoginMember.MEMBER_UUID_HEADER, "not-a-uuid"))
 				.andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.code").value(ErrorCode.INVALID_REQUEST.getCode()));
+
+		verify(loginMember, never()).requireMatching(any());
+		verify(getPaymentDetailUseCase, never()).getPaymentDetail(any(), any(), any());
 	}
 
 	private static PaymentDetailResult sampleResult() {

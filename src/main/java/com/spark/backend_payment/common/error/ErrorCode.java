@@ -15,10 +15,11 @@ public enum ErrorCode {
     INVALID_PAYMENT_REQUEST(400, 4006, "잘못된 결제 요청입니다."),
 
     // HTTP 401 Unauthorized (4100~4199)
-    // 인증 관련 코드는 Security 연동 시 추가한다.
+    UNAUTHORIZED(401, 4100, "인증이 필요합니다."),
 
     // HTTP 403 Forbidden (4300~4399)
     PAYMENT_ACCESS_DENIED(403, 4300, "해당 결제에 접근할 수 없습니다."),
+    FORBIDDEN(403, 4301, "접근 권한이 없습니다."),
 
     // HTTP 404 Not Found (4400~4499)
     NOT_FOUND(404, 4400, "요청한 리소스를 찾을 수 없습니다."),

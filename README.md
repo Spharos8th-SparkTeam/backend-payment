@@ -40,7 +40,7 @@ backend-payment/
 │   └── payment-current.sql          # 공식 스키마 (payment / payment_test 공통)
 ├── src/main/java/com/spark/backend_payment/
 │   ├── BackendPaymentApplication.java
-│   ├── adaptor/                     # in(web controller/response), out(mysql)
+│   ├── adaptor/                     # in(web auth/controller/response), out(mysql)
 │   ├── application/                 # port.in · port.out · service
 │   ├── common/                      # error, response
 │   ├── config/OpenApiConfig.java
@@ -64,7 +64,10 @@ backend-payment/
 | `DB_URL` | 로컬 실행용 MySQL JDBC URL (`payment` 스키마) |
 | `DB_USERNAME` | DB 사용자 (예: `payment_user`) |
 | `DB_PASSWORD` | DB 비밀번호 |
+| `GATEWAY_INTERNAL_TOKEN_SECRET` | Gateway 내부 토큰 검증용 Base64 비밀(32바이트 이상). Gateway와 동일 값. 값은 팀 내부 공유 |
 | `PAYMENT_TEST_DB_URL` | 영속성 테스트용 JDBC URL. 미설정 시 `jdbc:mysql://localhost:3306/payment_test?...` |
+
+`GATEWAY_INTERNAL_TOKEN_SECRET`이 없거나 Base64가 아니거나 32바이트 미만이면 애플리케이션이 기동되지 않는다.
 
 ### 집(홈) 로컬 오버라이드
 
@@ -123,11 +126,13 @@ JPA는 `ddl-auto: validate`만 사용한다. 스키마는 위 SQL로 수동 적�
 ## 결제 상세 조회
 
 - Method / Path: `GET /api/v1/payments/{paymentUuid}`
-- Header: `X-Member-UUID` (Gateway가 인증 후 전달. 로컬 직접 호출 시 위조 가능)
+- Header: `X-Member-UUID`, `X-Internal-Token` (Gateway가 액세스 토큰 검증 후 설정)
+- 내부 인증: `X-Internal-Token` 서명·만료·`sub` 검증 후, 헤더 UUID와 `sub`가 일치할 때만 UseCase 호출
 - 응답: `ApiResponse`로 감싼 결제 상세 (`providerIntentId`, `clientSecret` 등 PG 민감정보 미포함)
-- 권한: 결제 `buyerUuid`와 헤더 회원 UUID가 일치해야 한다. 불일치 시 HTTP 403
+- 권한: 결제 `buyerUuid`와 인증된 회원 UUID가 일치해야 한다. 불일치 시 HTTP 403 (`PAYMENT_ACCESS_DENIED`)
 - 보존 조회: `createdAt` 기준 5년 초과 시 HTTP 404. 삭제·파기 정책은 미구현
 - `refundedAt`: 성공 환불(`payment_refund.status=SUCCEEDED`)의 `completedAt`
+- Gateway 경유 호출을 권장한다. 서비스 직접 호출 시에는 유효한 내부 토큰이 필요하다.
 
 ## 영속성 테스트
 
@@ -144,6 +149,7 @@ JPA는 `ddl-auto: validate`만 사용한다. 스키마는 위 SQL로 수동 적�
 
 ```bash
 ./gradlew test --tests com.spark.backend_payment.application.service.GetPaymentDetailServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.auth.LoginMemberTest
 ./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
 ./gradlew test --tests com.spark.backend_payment.adaptor.in.web.exception.PaymentDomainExceptionHandlerTest
 ./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
