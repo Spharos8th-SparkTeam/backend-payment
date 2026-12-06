@@ -26,6 +26,9 @@ public interface PaymentRepositoryPort {
 
 	Optional<Payment> findByPaymentUuid(UUID paymentUuid);
 
+	/** 결제 도메인과 영속 createdAt 을 함께 조회한다. 상세 조회·보존 기간 검증용. */
+	Optional<PaymentLoad> findPaymentLoadByPaymentUuid(UUID paymentUuid);
+
 	Optional<Payment> findByPaymentUuidForUpdate(UUID paymentUuid);
 
 	Optional<Payment> findByIdempotencyKey(String idempotencyKey);

@@ -3,6 +3,7 @@ package com.spark.backend_payment.adaptor.out.mysql;
 import com.spark.backend_payment.adaptor.out.mysql.mapper.PaymentEntityMapper;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentJpaRepository;
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentStatusLogJpaRepository;
+import com.spark.backend_payment.application.port.out.PaymentLoad;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
@@ -97,6 +98,14 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 		return paymentJpaRepository
 				.findByPaymentUuid(paymentUuid.toString())
 				.map(paymentEntityMapper::toDomain);
+	}
+
+	@Override
+	@Transactional(readOnly = true)
+	public Optional<PaymentLoad> findPaymentLoadByPaymentUuid(UUID paymentUuid) {
+		return paymentJpaRepository
+				.findByPaymentUuid(paymentUuid.toString())
+				.map(entity -> new PaymentLoad(paymentEntityMapper.toDomain(entity), entity.getCreatedAt()));
 	}
 
 	@Override

@@ -38,6 +38,11 @@ dependencies {
 	// Swagger
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.0.3'
 
+	// Gateway 내부 토큰 검증 (JJWT)
+	implementation 'io.jsonwebtoken:jjwt-api:0.12.6'
+	runtimeOnly 'io.jsonwebtoken:jjwt-impl:0.12.6'
+	runtimeOnly 'io.jsonwebtoken:jjwt-jackson:0.12.6'
+
 	// Actuator & Prometheus
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
@@ -54,6 +59,8 @@ dependencies {
 	testImplementation 'com.tngtech.archunit:archunit-junit5:1.5.1'
 	testCompileOnly 'org.projectlombok:lombok'
 	testAnnotationProcessor 'org.projectlombok:lombok'
+	testRuntimeOnly 'io.jsonwebtoken:jjwt-impl:0.12.6'
+	testRuntimeOnly 'io.jsonwebtoken:jjwt-jackson:0.12.6'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 

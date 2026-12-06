@@ -5,6 +5,7 @@ import com.spark.backend_payment.common.error.ErrorResponseDTO;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
 import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
+import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
 import com.spark.backend_payment.domain.exception.PaymentDomainException;
 import lombok.extern.slf4j.Slf4j;
@@ -18,6 +19,12 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice
 public class PaymentDomainExceptionHandler {
+
+	@ExceptionHandler(PaymentAccessDeniedException.class)
+	public ResponseEntity<ErrorResponseDTO> handleAccessDenied(PaymentAccessDeniedException exception) {
+		log.warn("결제 접근 거부");
+		return buildErrorResponse(ErrorCode.PAYMENT_ACCESS_DENIED);
+	}
 
 	@ExceptionHandler(PaymentAmountMismatchException.class)
 	public ResponseEntity<ErrorResponseDTO> handleAmountMismatch(PaymentAmountMismatchException exception) {

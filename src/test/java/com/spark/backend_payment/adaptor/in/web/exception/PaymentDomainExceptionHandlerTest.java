@@ -7,6 +7,7 @@ import com.spark.backend_payment.common.error.ErrorResponseDTO;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.InvalidMoneyException;
 import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
+import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -20,6 +21,15 @@ class PaymentDomainExceptionHandlerTest {
 	@BeforeEach
 	void setUp() {
 		handler = new PaymentDomainExceptionHandler();
+	}
+
+	@Test
+	@DisplayName("결제 접근 거부는 PAYMENT_ACCESS_DENIED로 매핑한다")
+	void paymentAccessDeniedMapsToForbidden() {
+		ResponseEntity<ErrorResponseDTO> response =
+				handler.handleAccessDenied(new PaymentAccessDeniedException("denied"));
+
+		assertErrorResponse(response, ErrorCode.PAYMENT_ACCESS_DENIED, 403);
 	}
 
 	@Test
