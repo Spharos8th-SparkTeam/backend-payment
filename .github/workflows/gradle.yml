@@ -1,0 +1,203 @@
+# This workflow uses actions that are not certified by GitHub.
+# They are provided by a third-party and are governed by
+# separate terms of service, privacy policy, and support
+# documentation.
+# This workflow will build a Java project with Gradle and cache/restore any dependencies to improve the workflow execution time
+# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-java-with-gradle
+
+name: Java CI with Gradle
+
+on:
+  push:
+    branches: ["main", "develop"]
+  # pull_request:
+  #   types: [closed]
+  #   branches: ["main", "develop"]
+
+permissions:
+  contents: read
+
+jobs:
+  CI-CD:
+    if: github.event_name == 'push'
+    # if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        # with:
+        #   ref: ${{ github.event.pull_request.merge_commit_sha }}
+
+      - name: docker build & docker hub push
+        run: |
+          echo "${{ secrets.DOCKER_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
+          docker build -t "${{ secrets.DOCKER_USERNAME }}/backend-payment:${{ github.run_number }}" .
+          docker push "${{ secrets.DOCKER_USERNAME }}/backend-payment:${{ github.run_number }}"
+
+  Deploy-Dev:
+    needs: CI-CD
+    if: github.ref_name == 'develop'
+    runs-on: [self-hosted, Windows, X64]
+
+    steps:
+      - name: Deploy to develop
+        shell: powershell
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          IMAGE_TAG: ${{ github.run_number }}
+          DB_URL: ${{ secrets.DB_URL_DEV }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME_DEV }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD_DEV }}
+          GATEWAY_INTERNAL_TOKEN_SECRET: ${{ secrets.GATEWAY_INTERNAL_TOKEN_SECRET_DEV }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $requiredEnv = @(
+            "DOCKER_USERNAME",
+            "DOCKER_PASSWORD",
+            "IMAGE_TAG",
+            "DB_URL",
+            "DB_USERNAME",
+            "DB_PASSWORD",
+            "GATEWAY_INTERNAL_TOKEN_SECRET"
+          )
+
+          foreach ($name in $requiredEnv) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+
+            if ([string]::IsNullOrWhiteSpace($value)) {
+              Write-Error "Missing required environment variable: $name"
+              exit 1
+            }
+          }
+
+          $image = "$env:DOCKER_USERNAME/backend-payment:$env:IMAGE_TAG"
+
+          docker pull $image
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $network = @(
+            docker network ls --format "{{.Name}}" |
+              Where-Object { $_ -eq "spharos" }
+          )
+          if ($network.Count -eq 0) {
+            docker network create spharos
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+          $container = @(
+            docker ps -a --filter "name=backend-payment" --format "{{.Names}}" |
+              Where-Object { $_ -eq "backend-payment" }
+          )
+          if ($container.Count -gt 0) {
+            docker rm -f backend-payment
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+          docker run -d `
+            --name backend-payment `
+            --restart unless-stopped `
+            --network spharos `
+            -e SPRING_PROFILES_ACTIVE=dev `
+            -e CONFIG_SERVER_URL=http://config-server:8888 `
+            -e EUREKA_URL=http://eureka:8761/eureka/ `
+            -e DB_URL `
+            -e DB_USERNAME `
+            -e DB_PASSWORD `
+            -e GATEWAY_INTERNAL_TOKEN_SECRET `
+            $image
+
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $running = docker inspect -f "{{.State.Running}}" backend-payment
+          if ($LASTEXITCODE -ne 0 -or $running -ne "true") { exit 1 }
+
+      - name: Check backend-payment Container
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          docker ps --filter "name=^/backend-payment$"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $running = docker inspect -f "{{.State.Running}}" backend-payment
+          if ($LASTEXITCODE -ne 0 -or $running -ne "true") { exit 1 }
+
+  Deploy-Prod:
+    needs: CI-CD
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to prod
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          IMAGE_TAG: ${{ github.run_number }}
+          DB_URL: ${{ secrets.DB_URL_PROD }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME_PROD }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD_PROD }}
+          GATEWAY_INTERNAL_TOKEN_SECRET: ${{ secrets.GATEWAY_INTERNAL_TOKEN_SECRET_PROD }}
+
+        with:
+          host: ${{ secrets.HOST_EC2 }}
+          username: ubuntu
+          key: ${{ secrets.EC2_KEY }}
+          port: 22
+          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET
+          script: |
+            set -eu
+
+            for name in \
+              DOCKER_USERNAME \
+              DOCKER_PASSWORD \
+              IMAGE_TAG \
+              DB_URL \
+              DB_USERNAME \
+              DB_PASSWORD \
+              GATEWAY_INTERNAL_TOKEN_SECRET
+            do
+              value="$(printenv "$name" || true)"
+
+              case "$value" in
+                *[![:space:]]*) ;;
+                *)
+                  echo "Missing required environment variable: $name" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+
+            IMAGE="$DOCKER_USERNAME/backend-payment:$IMAGE_TAG"
+
+            echo "$DOCKER_PASSWORD" | sudo docker login \
+              -u "$DOCKER_USERNAME" \
+              --password-stdin
+
+            sudo docker pull "$IMAGE"
+
+            sudo docker network inspect spharos >/dev/null 2>&1 \
+              || sudo docker network create spharos
+
+            sudo docker rm -f backend-payment 2>/dev/null || true
+
+            sudo docker run -d \
+              --name backend-payment \
+              --restart unless-stopped \
+              --network spharos \
+              -e SPRING_PROFILES_ACTIVE=prod \
+              -e CONFIG_SERVER_URL=http://config-server:8888 \
+              -e EUREKA_URL=http://eureka:8761/eureka/ \
+              -e DB_URL="$DB_URL" \
+              -e DB_USERNAME="$DB_USERNAME" \
+              -e DB_PASSWORD="$DB_PASSWORD" \
+              -e GATEWAY_INTERNAL_TOKEN_SECRET="$GATEWAY_INTERNAL_TOKEN_SECRET" \
+              "$IMAGE"
+
+            test "$(sudo docker inspect -f '{{.State.Running}}' backend-payment)" = true
+            sudo docker ps --filter "name=^/backend-payment$"
+            sudo docker logs --tail 50 backend-payment
