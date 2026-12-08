@@ -28,6 +28,7 @@ class PaymentRestoreTest {
 				now,
 				"idem",
 				PaymentStatus.SUCCEEDED,
+				null,
 				"pi_1",
 				"ch_1",
 				now,

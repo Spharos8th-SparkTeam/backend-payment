@@ -35,6 +35,7 @@ public class Payment {
 	private final String idempotencyKey;
 
 	private PaymentStatus status;
+	private String providerSessionId;
 	private String providerIntentId;
 	private String providerChargeId;
 	private Instant approvedAt;
@@ -136,6 +137,7 @@ public class Payment {
 			Instant termsAgreedAt,
 			String idempotencyKey,
 			PaymentStatus status,
+			String providerSessionId,
 			String providerIntentId,
 			String providerChargeId,
 			Instant approvedAt,
@@ -156,6 +158,9 @@ public class Payment {
 		requireText(termsCode, MAX_TERMS_LENGTH, "약관 코드");
 		requireText(termsVersion, MAX_TERMS_LENGTH, "약관 버전");
 		requireText(idempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH, "멱등 키");
+		if (providerSessionId != null) {
+			requireText(providerSessionId, MAX_PROVIDER_ID_LENGTH, "PG 결제 세션 식별자");
+		}
 		if (providerIntentId != null) {
 			requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
 		}
@@ -184,6 +189,7 @@ public class Payment {
 						termsAgreedAt,
 						idempotencyKey);
 		payment.status = status;
+		payment.providerSessionId = providerSessionId;
 		payment.providerIntentId = providerIntentId;
 		payment.providerChargeId = providerChargeId;
 		payment.approvedAt = approvedAt;
@@ -194,6 +200,29 @@ public class Payment {
 		return payment;
 	}
 
+	// Checkout Session 연결. PaymentIntent ID 없이 READY → PROCESSING.
+	public Optional<PaymentStatusChange> attachCheckoutSession(
+			String providerSessionId, PaymentChangeSource source) {
+		requireText(providerSessionId, MAX_PROVIDER_ID_LENGTH, "PG 결제 세션 식별자");
+		requireNonNull(source, "변경 주체");
+
+		if (providerSessionId.equals(this.providerSessionId)) {
+			return Optional.empty();
+		}
+		if (this.providerSessionId != null) {
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 세션이 연결된 결제입니다.");
+		}
+		if (status != PaymentStatus.READY) {
+			throw new InvalidPaymentStateTransitionException(
+					"허용되지 않는 결제 상태 전이입니다. from=" + status + ", to=" + PaymentStatus.PROCESSING);
+		}
+
+		PaymentStatusChange statusChange = changeStatus(PaymentStatus.PROCESSING, source, null);
+		this.providerSessionId = providerSessionId;
+		return Optional.of(statusChange);
+	}
+
+	// PaymentIntent ID 연결. Checkout Session 경로와 역할을 분리한다.
 	public Optional<PaymentStatusChange> markProcessing(
 			String providerIntentId, PaymentChangeSource source) {
 		requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
@@ -303,12 +332,18 @@ public class Payment {
 		}
 	}
 
-	// 같은 멱등 키로 들어온 요청이 기존 결제와 같은 내용인지 확인
+	// 같은 멱등 키로 들어온 요청이 기존 결제와 같은 내용인지 확인 (금액은 Body에 없어 스냅샷 기준으로 유지)
 	public void assertSameRequest(
-			UUID requestedTradeUuid, UUID requestedBuyerUuid, Money requestedAmount) {
+			UUID requestedTradeUuid,
+			UUID requestedBuyerUuid,
+			PaymentMethod requestedMethod,
+			String requestedTermsCode,
+			String requestedTermsVersion) {
 		if (!tradeUuid.equals(requestedTradeUuid)
 				|| !buyerUuid.equals(requestedBuyerUuid)
-				|| !amount.equals(requestedAmount)) {
+				|| method != requestedMethod
+				|| !termsCode.equals(requestedTermsCode)
+				|| !termsVersion.equals(requestedTermsVersion)) {
 			throw new IdempotencyKeyConflictException("동일한 멱등 키에 다른 요청 내용이 전달되었습니다.");
 		}
 	}
@@ -404,6 +439,10 @@ public class Payment {
 
 	public PaymentStatus getStatus() {
 		return status;
+	}
+
+	public String getProviderSessionId() {
+		return providerSessionId;
 	}
 
 	public String getProviderIntentId() {

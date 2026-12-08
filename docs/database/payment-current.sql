@@ -9,7 +9,16 @@ CREATE TABLE `payment` (
     `currency_code` CHAR(3) NOT NULL DEFAULT 'USD',
     `method_code` VARCHAR(20) NOT NULL,
     `status` VARCHAR(20) NOT NULL DEFAULT 'READY',
+    `active_trade_uuid` CHAR(36)
+    GENERATED ALWAYS AS (
+        CASE
+            WHEN status IN ('READY', 'PROCESSING', 'SUCCEEDED', 'REFUNDED')
+            THEN trade_uuid
+            ELSE NULL
+        END
+    ) STORED,
     `provider_name` VARCHAR(20) NOT NULL DEFAULT 'STRIPE',
+    `provider_session_id` VARCHAR(255) NULL,
     `provider_intent_id` VARCHAR(255) NULL,
     `provider_charge_id` VARCHAR(255) NULL,
     `product_name_snapshot` VARCHAR(100) NOT NULL,
@@ -27,6 +36,12 @@ CREATE TABLE `payment` (
     `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
 
     PRIMARY KEY (id),
+
+    CONSTRAINT uk_payment_active_trade
+        UNIQUE (active_trade_uuid),
+
+    CONSTRAINT uk_payment_provider_session
+        UNIQUE (provider_name, provider_session_id),
 
     CONSTRAINT uk_payment_provider_intent
         UNIQUE (provider_name, provider_intent_id),
@@ -133,5 +148,3 @@ CREATE TABLE processed_event (
 
     PRIMARY KEY (event_id)
 ) COMMENT='거래 취소에 따른 결제 취소 이벤트의 멱등 키';
-
-

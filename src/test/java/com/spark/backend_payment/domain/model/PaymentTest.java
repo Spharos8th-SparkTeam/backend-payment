@@ -169,6 +169,39 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("Checkout Session 연결 시 READY에서 PROCESSING으로 전이하고 Intent ID는 null이다")
+	void attachesCheckoutSessionFromReady() {
+		Payment payment = newPayment();
+
+		Optional<PaymentStatusChange> change =
+				payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(payment.getProviderSessionId()).isEqualTo("cs_test_1");
+		assertThat(payment.getProviderIntentId()).isNull();
+		assertThat(change)
+				.contains(
+						new PaymentStatusChange(
+								PaymentStatus.READY,
+								PaymentStatus.PROCESSING,
+								PaymentChangeSource.SYSTEM,
+								null));
+	}
+
+	@Test
+	@DisplayName("같은 Checkout Session 재전달은 이력 없이 무시한다")
+	void ignoresDuplicateAttachCheckoutSession() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		Optional<PaymentStatusChange> change =
+				payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getProviderSessionId()).isEqualTo("cs_test_1");
+	}
+
+	@Test
 	@DisplayName("같은 PG 결제 의도로 다시 PROCESSING 처리하면 이력 없이 무시한다")
 	void ignoresDuplicateMarkProcessing() {
 		Payment payment = paymentIn(PaymentStatus.PROCESSING);
@@ -570,13 +603,20 @@ class PaymentTest {
 	void assertsSameRequest() {
 		Payment payment = newPayment();
 
-		payment.assertSameRequest(TRADE_UUID, BUYER_UUID, AMOUNT);
+		payment.assertSameRequest(
+				TRADE_UUID, BUYER_UUID, PaymentMethod.CARD, "PURCHASE_TERMS", "v1");
 
-		assertThatThrownBy(() -> payment.assertSameRequest(UUID.randomUUID(), BUYER_UUID, AMOUNT))
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						UUID.randomUUID(), BUYER_UUID, PaymentMethod.CARD, "PURCHASE_TERMS", "v1"))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
-		assertThatThrownBy(() -> payment.assertSameRequest(TRADE_UUID, UUID.randomUUID(), AMOUNT))
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						TRADE_UUID, UUID.randomUUID(), PaymentMethod.CARD, "PURCHASE_TERMS", "v1"))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
-		assertThatThrownBy(() -> payment.assertSameRequest(TRADE_UUID, BUYER_UUID, usd("1.00")))
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						TRADE_UUID, BUYER_UUID, PaymentMethod.MOBILE, "PURCHASE_TERMS", "v1"))
+				.isInstanceOf(IdempotencyKeyConflictException.class);
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						TRADE_UUID, BUYER_UUID, PaymentMethod.CARD, "OTHER", "v1"))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
 	}
 

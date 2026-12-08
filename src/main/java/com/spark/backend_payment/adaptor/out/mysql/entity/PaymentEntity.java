@@ -26,6 +26,9 @@ import lombok.NoArgsConstructor;
 		name = "payment",
 		uniqueConstraints = {
 			@UniqueConstraint(
+					name = "uk_payment_provider_session",
+					columnNames = {"provider_name", "provider_session_id"}),
+			@UniqueConstraint(
 					name = "uk_payment_provider_intent",
 					columnNames = {"provider_name", "provider_intent_id"})
 		})
@@ -65,6 +68,9 @@ public class PaymentEntity extends BaseEntity {
 	@Enumerated(EnumType.STRING)
 	@Column(name = "provider_name", nullable = false, length = 20)
 	private PaymentProvider providerName;
+
+	@Column(name = "provider_session_id", length = 255)
+	private String providerSessionId;
 
 	@Column(name = "provider_intent_id", length = 255)
 	private String providerIntentId;
@@ -116,6 +122,7 @@ public class PaymentEntity extends BaseEntity {
 			PaymentMethod methodCode,
 			PaymentStatus status,
 			PaymentProvider providerName,
+			String providerSessionId,
 			String providerIntentId,
 			String providerChargeId,
 			String productNameSnapshot,
@@ -137,6 +144,7 @@ public class PaymentEntity extends BaseEntity {
 		this.methodCode = methodCode;
 		this.status = status;
 		this.providerName = providerName;
+		this.providerSessionId = providerSessionId;
 		this.providerIntentId = providerIntentId;
 		this.providerChargeId = providerChargeId;
 		this.productNameSnapshot = productNameSnapshot;
@@ -155,6 +163,7 @@ public class PaymentEntity extends BaseEntity {
 	// id·version·createdAt·식별자·금액·멱등키 등은 변경하지 않는다.
 	public void updatePaymentResult(
 			PaymentStatus status,
+			String providerSessionId,
 			String providerIntentId,
 			String providerChargeId,
 			Instant approvedAt,
@@ -163,6 +172,7 @@ public class PaymentEntity extends BaseEntity {
 			String failureCode,
 			String failureReason) {
 		this.status = status;
+		this.providerSessionId = providerSessionId;
 		this.providerIntentId = providerIntentId;
 		this.providerChargeId = providerChargeId;
 		this.approvedAt = approvedAt;

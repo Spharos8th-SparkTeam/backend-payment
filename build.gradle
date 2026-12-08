@@ -38,6 +38,9 @@ dependencies {
 	// Swagger
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.0.3'
 
+	// Stripe Checkout Sessions
+	implementation 'com.stripe:stripe-java:34.2.0'
+
 	// Gateway 내부 토큰 검증 (JJWT)
 	implementation 'io.jsonwebtoken:jjwt-api:0.12.6'
 	runtimeOnly 'io.jsonwebtoken:jjwt-impl:0.12.6'
