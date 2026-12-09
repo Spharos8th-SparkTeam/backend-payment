@@ -25,6 +25,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -55,6 +56,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	private final TransactionTemplate transactionTemplate;
 	private final Sleeper sleeper;
 
+	@Autowired
 	public CreatePaymentService(
 			PaymentRepositoryPort paymentRepositoryPort,
 			TradeQueryPort tradeQueryPort,

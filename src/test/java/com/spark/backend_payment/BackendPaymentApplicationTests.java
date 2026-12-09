@@ -1,7 +1,14 @@
 package com.spark.backend_payment;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
+import com.spark.backend_payment.application.service.CreatePaymentService;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
 
@@ -20,6 +27,24 @@ import org.springframework.test.context.TestPropertySource;
 		})
 class BackendPaymentApplicationTests {
 
+	@Autowired
+	private ApplicationContext applicationContext;
+
+	@Autowired
+	private CreatePaymentService createPaymentService;
+
+	@Autowired
+	private CreatePaymentUseCase createPaymentUseCase;
+
 	@Test
 	void contextLoads() {}
+
+	@Test
+	@DisplayName("CreatePaymentService 빈이 Spring 생성자 주입으로 등록된다")
+	void loadsCreatePaymentServiceBean() {
+		assertThat(createPaymentService).isNotNull();
+		assertThat(createPaymentUseCase).isSameAs(createPaymentService);
+		assertThat(applicationContext.getBean(CreatePaymentService.class))
+				.isSameAs(createPaymentService);
+	}
 }
