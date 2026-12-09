@@ -8,6 +8,7 @@ import com.spark.backend_payment.common.error.ErrorCode;
 import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.ApiException;
 import com.stripe.exception.AuthenticationException;
+import com.stripe.exception.CardException;
 import com.stripe.exception.IdempotencyException;
 import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.PermissionException;
@@ -110,5 +111,47 @@ class StripeCheckoutAdapterTest {
 
 		assertThat(StripeCheckoutAdapter.isIdempotencyParameterMismatch(mismatch)).isTrue();
 		assertThat(StripeCheckoutAdapter.isIdempotencyRequestInProgress(mismatch)).isFalse();
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(mismatch)).isFalse();
+	}
+
+	@Test
+	@DisplayName("InvalidRequest·인증 오류는 Session 미생성 확정으로 본다")
+	void classifiesDefinitiveCreateRejections() {
+		InvalidRequestException invalid = mock(InvalidRequestException.class);
+		when(invalid.getStatusCode()).thenReturn(400);
+		when(invalid.getCode()).thenReturn("parameter_invalid");
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(invalid)).isTrue();
+
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(
+						mock(AuthenticationException.class)))
+				.isTrue();
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(
+						mock(PermissionException.class)))
+				.isTrue();
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(mock(CardException.class)))
+				.isTrue();
+	}
+
+	@Test
+	@DisplayName("연결 실패·429·5xx는 Session 생성 여부 불확실로 본다")
+	void classifiesUncertainCreateFailures() {
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(
+						mock(ApiConnectionException.class)))
+				.isFalse();
+
+		RateLimitException rateLimit = mock(RateLimitException.class);
+		when(rateLimit.getStatusCode()).thenReturn(429);
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(rateLimit)).isFalse();
+
+		ApiException serverError = mock(ApiException.class);
+		when(serverError.getStatusCode()).thenReturn(503);
+		when(serverError.getCode()).thenReturn("api_error");
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(serverError)).isFalse();
+
+		ApiException inUse = mock(ApiException.class);
+		when(inUse.getStatusCode()).thenReturn(409);
+		when(inUse.getCode()).thenReturn("idempotency_key_in_use");
+		when(inUse.getMessage()).thenReturn("There is currently another in-progress request");
+		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(inUse)).isFalse();
 	}
 }

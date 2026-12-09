@@ -1,6 +1,7 @@
 package com.spark.backend_payment.adaptor.out.pg;
 
 import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationRejectedException;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
@@ -8,7 +9,9 @@ import com.spark.backend_payment.config.StripeProperties;
 import com.stripe.StripeClient;
 import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.AuthenticationException;
+import com.stripe.exception.CardException;
 import com.stripe.exception.IdempotencyException;
+import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.PermissionException;
 import com.stripe.exception.RateLimitException;
 import com.stripe.exception.StripeException;
@@ -82,6 +85,7 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 			return toResult(session);
 		} catch (ApiConnectionException exception) {
 			log.warn("Stripe Checkout Session 생성 연결 실패. type={}", exception.getClass().getSimpleName());
+			// 응답 유실·타임아웃 가능 — Session 생성 여부 불확실
 			throw new BusinessException(ErrorCode.BAD_GATEWAY);
 		} catch (StripeException exception) {
 			// stripe-java 34.x: 409 idempotency_key_in_use → ApiException,
@@ -101,11 +105,21 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 						exception.getClass().getSimpleName(),
 						exception.getStatusCode(),
 						exception.getCode());
-				// 동일 키에 다른 파라미터 — 신규 Session으로 우회하지 않는다.
+				// 선행 요청 Session 존재 가능 — FAILED로 확정하지 않는다.
 				throw new BusinessException(ErrorCode.BAD_GATEWAY);
 			}
+			if (isDefinitiveSessionCreationRejection(exception)) {
+				log.warn(
+						"Stripe Checkout Session 생성 거절(미생성 확정). type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+				throw new CheckoutSessionCreationRejectedException(
+						resolveFailureCode(exception),
+						resolveFailureReason(exception));
+			}
 			log.warn(
-					"Stripe Checkout Session 생성 실패. type={}, status={}, code={}",
+					"Stripe Checkout Session 생성 실패(생성 여부 불확실). type={}, status={}, code={}",
 					exception.getClass().getSimpleName(),
 					exception.getStatusCode(),
 					exception.getCode());
@@ -204,6 +218,54 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 		String message = exception.getMessage() == null ? "" : exception.getMessage().toLowerCase();
 		return message.contains("same parameters they were first used with")
 				|| message.contains("different parameters");
+	}
+
+	/**
+	 * Session이 생성되지 않았음이 확실한 거절.
+	 * 연결 실패·429·5xx·멱등 충돌은 제외한다. 모든 4xx를 확정 실패로 보지 않는다.
+	 */
+	static boolean isDefinitiveSessionCreationRejection(StripeException exception) {
+		if (exception instanceof ApiConnectionException || exception instanceof RateLimitException) {
+			return false;
+		}
+		if (isIdempotencyRequestInProgress(exception) || isIdempotencyParameterMismatch(exception)) {
+			return false;
+		}
+		if (exception instanceof AuthenticationException
+				|| exception instanceof PermissionException
+				|| exception instanceof InvalidRequestException
+				|| exception instanceof CardException) {
+			return true;
+		}
+		Integer statusCode = exception.getStatusCode();
+		if (statusCode == null || statusCode == 429 || statusCode >= 500 || statusCode == 409) {
+			return false;
+		}
+		// 그 외 클라이언트 오류(400대)만 미생성 확정으로 본다.
+		return statusCode >= 400 && statusCode < 500;
+	}
+
+	private static String resolveFailureCode(StripeException exception) {
+		String code = exception.getCode();
+		if (code != null && !code.isBlank()) {
+			return truncate(code, 100);
+		}
+		return truncate(exception.getClass().getSimpleName(), 100);
+	}
+
+	private static String resolveFailureReason(StripeException exception) {
+		String message = exception.getMessage();
+		if (message == null || message.isBlank()) {
+			return "Stripe Checkout Session 생성이 거절되었습니다.";
+		}
+		return truncate(message, 500);
+	}
+
+	private static String truncate(String value, int maxLength) {
+		if (value.length() <= maxLength) {
+			return value;
+		}
+		return value.substring(0, maxLength);
 	}
 
 	private String buildSuccessUrl(UUID paymentUuid) {

@@ -133,8 +133,9 @@ Response `data`:
 
 ## Stripe 장애
 
-- 확정 실패: 결제 READY 유지 가능. 동일 멱등키로 Session 복구
-- 타임아웃 등 불확실: FAILED/CANCELED로 확정하지 않음
+- **미생성 확정**(InvalidRequest·인증/권한 등): READY → FAILED, 이력·failedAt 저장, 활성 슬롯 해제. 동일 멱등 키 재생성 금지, 신규 멱등 키로 재결제 가능
+- **생성 여부 불확실**(연결 실패·타임아웃·429·5xx): READY 유지. 동일 멱등 키로 Session 복구 가능
+- 멱등 키 처리 중 충돌: 기존 재조회 복구 유지
 - Stripe Idempotency-Key: `checkout-session:{paymentUuid}` (무기한 보장 가정 금지)
 
 ## 후속 작업

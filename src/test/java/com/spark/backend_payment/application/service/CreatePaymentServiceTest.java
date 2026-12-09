@@ -12,6 +12,7 @@ import static org.mockito.Mockito.when;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
 import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationRejectedException;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CheckoutSessionResult;
@@ -267,8 +268,8 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
-	@DisplayName("Stripe API 실패는 BAD_GATEWAY로 전파한다")
-	void stripeFailure() {
+	@DisplayName("Stripe 불확실 실패는 READY를 유지하고 BAD_GATEWAY로 전파한다")
+	void stripeUncertainFailureKeepsReady() {
 		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
 		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
 				.thenReturn(Optional.of(payableTrade()));
@@ -280,6 +281,107 @@ class CreatePaymentServiceTest {
 				.isInstanceOf(BusinessException.class)
 				.extracting(ex -> ((BusinessException) ex).getErrorCode())
 				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Stripe Session 생성 확정 거절 시 READY를 FAILED로 전환한다")
+	void marksFailedWhenStripeRejectsSessionCreation() {
+		AtomicReference<PaymentStatusChange> savedChange = new AtomicReference<>();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException(
+						"parameter_invalid", "Invalid success_url"));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> Optional.of(readyPayment(invocation.getArgument(0))));
+		org.mockito.Mockito.doAnswer(invocation -> {
+					savedChange.set(invocation.getArgument(1));
+					return null;
+				})
+				.when(paymentRepositoryPort)
+				.update(any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		assertThat(savedChange.get()).isNotNull();
+		assertThat(savedChange.get().previousStatus()).isEqualTo(PaymentStatus.READY);
+		assertThat(savedChange.get().currentStatus()).isEqualTo(PaymentStatus.FAILED);
+		verify(paymentRepositoryPort).update(any(), any());
+		verify(paymentRepositoryPort).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("확정 실패 후 동일 멱등 키로는 재생성하지 않는다")
+	void rejectsSameIdempotencyKeyAfterCreateRejected() {
+		Payment failed = failedPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), IDEMPOTENCY);
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(failed));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("FAILED 활성 슬롯 해제 후 신규 멱등 키로 재결제가 가능하다")
+	void allowsNewIdempotencyKeyAfterFailedPayment() {
+		Payment failed = failedPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "old-failed-idem");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of(failed));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_after_fail", "https://checkout.stripe.com/c/pay/cs_after_fail", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> Optional.of(readyPayment(invocation.getArgument(0))));
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_after_fail", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+
+		CreatePaymentResult result = service.createPayment(command());
+
+		assertThat(result.reused()).isFalse();
+		assertThat(result.checkoutUrl()).contains("cs_after_fail");
+		verify(paymentRepositoryPort).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("동시 요청으로 Session이 이미 연결되면 확정 실패여도 FAILED로 덮지 않는다")
+	void doesNotMarkFailedWhenSessionAlreadyAttached() {
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException(
+						"parameter_invalid", "Invalid success_url"));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any())).thenAnswer(invocation -> {
+			Payment attached = readyPayment(invocation.getArgument(0));
+			attached.attachCheckoutSession("cs_peer", PaymentChangeSource.SYSTEM);
+			return Optional.of(attached);
+		});
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
 	}
 
 	@Test
@@ -957,6 +1059,31 @@ class CreatePaymentServiceTest {
 				Instant.parse("2026-01-01T01:00:00Z"),
 				null,
 				null);
+	}
+
+	private static Payment failedPayment(UUID paymentUuid, String idempotencyKey) {
+		return Payment.restore(
+				paymentUuid,
+				TRADE,
+				BUYER,
+				PRODUCT,
+				Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"Nike Dunk Low",
+				"PAYMENT",
+				"2026-01",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				idempotencyKey,
+				PaymentStatus.FAILED,
+				null,
+				null,
+				null,
+				null,
+				Instant.parse("2026-01-01T01:00:00Z"),
+				null,
+				"parameter_invalid",
+				"Invalid success_url");
 	}
 
 	private static Payment readyPayment(UUID paymentUuid) {

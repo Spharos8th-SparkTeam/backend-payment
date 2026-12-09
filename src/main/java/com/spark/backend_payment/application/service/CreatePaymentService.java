@@ -3,6 +3,7 @@ package com.spark.backend_payment.application.service;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationRejectedException;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CheckoutSessionResult;
@@ -239,6 +240,47 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 							stripeIdempotencyKey(payment.getPaymentUuid())));
 		} catch (CheckoutSessionCreationInProgressException inProgress) {
 			return waitForPeerAttachedSession(payment.getPaymentUuid());
+		} catch (CheckoutSessionCreationRejectedException rejected) {
+			// 미생성 확정: TX 밖에서 실패를 커밋한 뒤 예외를 던져 롤백되지 않게 한다.
+			markCheckoutSessionCreationFailed(
+					payment.getPaymentUuid(), rejected.getFailureCode(), rejected.getMessage());
+			throw new BusinessException(ErrorCode.BAD_GATEWAY);
+		}
+	}
+
+	/**
+	 * READY 이고 Session 미연결일 때만 FAILED로 확정한다.
+	 * 동시 요청이 Session을 이미 연결했거나 상태가 바뀌었으면 덮어쓰지 않는다.
+	 */
+	private void markCheckoutSessionCreationFailed(
+			UUID paymentUuid, String failureCode, String failureReason) {
+		try {
+			transactionTemplate.executeWithoutResult(status -> {
+				Payment current = paymentRepositoryPort
+						.findByPaymentUuidForUpdate(paymentUuid)
+						.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
+				if (current.getProviderSessionId() != null) {
+					return;
+				}
+				if (current.getStatus() != PaymentStatus.READY) {
+					return;
+				}
+				PaymentStatusChange change = current
+						.fail(failureCode, failureReason, PaymentChangeSource.SYSTEM, Instant.now())
+						.orElse(null);
+				if (change != null) {
+					paymentRepositoryPort.update(current, change);
+				}
+			});
+		} catch (ConcurrentPaymentUpdateException concurrent) {
+			Payment latest = paymentRepositoryPort.findByPaymentUuid(paymentUuid).orElse(null);
+			if (latest != null
+					&& (latest.getStatus() == PaymentStatus.FAILED
+							|| latest.getProviderSessionId() != null
+							|| latest.getStatus() != PaymentStatus.READY)) {
+				return;
+			}
+			throw concurrent;
 		}
 	}
 
