@@ -6,7 +6,9 @@ import static org.mockito.Mockito.when;
 
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.stripe.exception.ApiConnectionException;
+import com.stripe.exception.ApiException;
 import com.stripe.exception.AuthenticationException;
+import com.stripe.exception.IdempotencyException;
 import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.PermissionException;
 import com.stripe.exception.RateLimitException;
@@ -58,5 +60,55 @@ class StripeCheckoutAdapterTest {
 				.isEqualTo(ErrorCode.INTERNAL_SERVER_ERROR);
 		assertThat(StripeCheckoutAdapter.classifyRetrieveFailure(mock(PermissionException.class)))
 				.isEqualTo(ErrorCode.INTERNAL_SERVER_ERROR);
+	}
+
+	@Test
+	@DisplayName("idempotency_key_in_use(409)는 처리 중 충돌로 분류한다")
+	void classifiesIdempotencyKeyInUseAsInProgress() {
+		ApiException inUse = mock(ApiException.class);
+		when(inUse.getStatusCode()).thenReturn(409);
+		when(inUse.getCode()).thenReturn("idempotency_key_in_use");
+		when(inUse.getMessage())
+				.thenReturn(
+						"There is currently another in-progress request using this Idempotent Key");
+
+		assertThat(StripeCheckoutAdapter.isIdempotencyRequestInProgress(inUse)).isTrue();
+		assertThat(StripeCheckoutAdapter.isIdempotencyParameterMismatch(inUse)).isFalse();
+	}
+
+	@Test
+	@DisplayName("코드 없는 409라도 in-progress 메시지면 처리 중 충돌로 본다")
+	void classifies409InProgressMessage() {
+		ApiException conflict = mock(ApiException.class);
+		when(conflict.getStatusCode()).thenReturn(409);
+		when(conflict.getCode()).thenReturn(null);
+		when(conflict.getMessage())
+				.thenReturn("There is currently another in-progress request using this Idempotent Key");
+
+		assertThat(StripeCheckoutAdapter.isIdempotencyRequestInProgress(conflict)).isTrue();
+	}
+
+	@Test
+	@DisplayName("일반 409는 멱등 처리 중 충돌로 보지 않는다")
+	void doesNotTreatArbitrary409AsInProgress() {
+		ApiException otherConflict = mock(ApiException.class);
+		when(otherConflict.getStatusCode()).thenReturn(409);
+		when(otherConflict.getCode()).thenReturn("resource_already_exists");
+		when(otherConflict.getMessage()).thenReturn("A resource with that id already exists");
+
+		assertThat(StripeCheckoutAdapter.isIdempotencyRequestInProgress(otherConflict)).isFalse();
+	}
+
+	@Test
+	@DisplayName("IdempotencyException(파라미터 불일치)은 처리 중 충돌이 아니다")
+	void classifiesParameterMismatchSeparately() {
+		IdempotencyException mismatch = new IdempotencyException(
+				"Keys for idempotent requests can only be used with the same parameters they were first used with.",
+				"req_test",
+				null,
+				400);
+
+		assertThat(StripeCheckoutAdapter.isIdempotencyParameterMismatch(mismatch)).isTrue();
+		assertThat(StripeCheckoutAdapter.isIdempotencyRequestInProgress(mismatch)).isFalse();
 	}
 }

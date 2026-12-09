@@ -1,5 +1,6 @@
 package com.spark.backend_payment.adaptor.out.pg;
 
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
@@ -7,6 +8,7 @@ import com.spark.backend_payment.config.StripeProperties;
 import com.stripe.StripeClient;
 import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.AuthenticationException;
+import com.stripe.exception.IdempotencyException;
 import com.stripe.exception.PermissionException;
 import com.stripe.exception.RateLimitException;
 import com.stripe.exception.StripeException;
@@ -82,6 +84,26 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 			log.warn("Stripe Checkout Session 생성 연결 실패. type={}", exception.getClass().getSimpleName());
 			throw new BusinessException(ErrorCode.BAD_GATEWAY);
 		} catch (StripeException exception) {
+			// stripe-java 34.x: 409 idempotency_key_in_use → ApiException,
+			// 400 type=idempotency_error(파라미터 불일치) → IdempotencyException
+			if (isIdempotencyRequestInProgress(exception)) {
+				log.warn(
+						"Stripe Checkout Session 생성 멱등 키 처리 중. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+				throw new CheckoutSessionCreationInProgressException(
+						"동일 Stripe 멱등 키로 Checkout Session 생성이 진행 중입니다.");
+			}
+			if (isIdempotencyParameterMismatch(exception)) {
+				log.warn(
+						"Stripe Checkout Session 생성 멱등 키 파라미터 불일치. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+				// 동일 키에 다른 파라미터 — 신규 Session으로 우회하지 않는다.
+				throw new BusinessException(ErrorCode.BAD_GATEWAY);
+			}
 			log.warn(
 					"Stripe Checkout Session 생성 실패. type={}, status={}, code={}",
 					exception.getClass().getSimpleName(),
@@ -148,6 +170,40 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 			return true;
 		}
 		return "resource_missing".equals(exception.getCode());
+	}
+
+	/**
+	 * 동일 멱등 키 요청이 아직 처리 중일 때의 충돌(재시도·원장 재조회 대상).
+	 * 모든 HTTP 409를 여기에 넣지 않고, Stripe 코드/메시지와 파라미터 불일치를 구분한다.
+	 */
+	static boolean isIdempotencyRequestInProgress(StripeException exception) {
+		if (isIdempotencyParameterMismatch(exception)) {
+			return false;
+		}
+		if ("idempotency_key_in_use".equals(exception.getCode())) {
+			return true;
+		}
+		Integer statusCode = exception.getStatusCode();
+		String message = exception.getMessage() == null ? "" : exception.getMessage().toLowerCase();
+		if (statusCode != null && statusCode == 409) {
+			return message.contains("in-progress")
+					|| message.contains("in progress")
+					|| message.contains("idempotent key");
+		}
+		return false;
+	}
+
+	/**
+	 * 동일 멱등 키에 서로 다른 요청 파라미터를 사용한 경우.
+	 * stripe-java는 type=idempotency_error 를 {@link IdempotencyException} 으로 매핑한다.
+	 */
+	static boolean isIdempotencyParameterMismatch(StripeException exception) {
+		if (exception instanceof IdempotencyException) {
+			return true;
+		}
+		String message = exception.getMessage() == null ? "" : exception.getMessage().toLowerCase();
+		return message.contains("same parameters they were first used with")
+				|| message.contains("different parameters");
 	}
 
 	private String buildSuccessUrl(UUID paymentUuid) {

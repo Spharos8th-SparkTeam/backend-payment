@@ -2,6 +2,7 @@ package com.spark.backend_payment.application.service;
 
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CheckoutSessionResult;
@@ -34,20 +35,50 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	private static final String PAYABLE_PAYMENT_STATUS = "PENDING";
 	private static final BigDecimal STRIPE_MIN_USD = new BigDecimal("0.50");
 
+	/**
+	 * Stripe 멱등 키 처리 중 충돌 후 선행 Session 연결을 기다리는 정책.
+	 * 내부 JWT TTL(60s)·서비스 간 호출 한도(1분)보다 짧게 두어 Gateway 타임아웃 전에 실패로 수렴한다.
+	 * Stripe Session 생성은 보통 수 초 이내이므로 15회 × 200ms = 3.0s 로 제한한다.
+	 */
+	static final int SESSION_WAIT_MAX_ATTEMPTS = 15;
+
+	static final long SESSION_WAIT_INTERVAL_MS = 200L;
+
+	@FunctionalInterface
+	interface Sleeper {
+		void sleep(long millis) throws InterruptedException;
+	}
+
 	private final PaymentRepositoryPort paymentRepositoryPort;
 	private final TradeQueryPort tradeQueryPort;
 	private final StripeCheckoutPort stripeCheckoutPort;
 	private final TransactionTemplate transactionTemplate;
+	private final Sleeper sleeper;
 
 	public CreatePaymentService(
 			PaymentRepositoryPort paymentRepositoryPort,
 			TradeQueryPort tradeQueryPort,
 			StripeCheckoutPort stripeCheckoutPort,
 			TransactionTemplate transactionTemplate) {
+		this(
+				paymentRepositoryPort,
+				tradeQueryPort,
+				stripeCheckoutPort,
+				transactionTemplate,
+				Thread::sleep);
+	}
+
+	CreatePaymentService(
+			PaymentRepositoryPort paymentRepositoryPort,
+			TradeQueryPort tradeQueryPort,
+			StripeCheckoutPort stripeCheckoutPort,
+			TransactionTemplate transactionTemplate,
+			Sleeper sleeper) {
 		this.paymentRepositoryPort = paymentRepositoryPort;
 		this.tradeQueryPort = tradeQueryPort;
 		this.stripeCheckoutPort = stripeCheckoutPort;
 		this.transactionTemplate = transactionTemplate;
+		this.sleeper = sleeper;
 	}
 
 	@Override
@@ -163,13 +194,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 
 	private CheckoutSessionResult ensureCheckoutSession(Payment payment) {
 		if (payment.getProviderSessionId() != null) {
-			CheckoutSessionResult existing = stripeCheckoutPort
-					.retrieveCheckoutSession(payment.getProviderSessionId())
-					.orElseThrow(() -> new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE));
-			if (!existing.isOpen() || existing.checkoutUrl() == null || existing.checkoutUrl().isBlank()) {
-				throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
-			}
-			return existing;
+			return requireOpenCheckoutSession(payment.getProviderSessionId());
 		}
 
 		if (!payment.canCreateCheckoutSession()) {
@@ -190,13 +215,64 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	}
 
 	private CheckoutSessionResult createOrRecoverSession(Payment payment) {
-		return stripeCheckoutPort.createCheckoutSession(
-				new CreateCheckoutSessionCommand(
-						payment.getPaymentUuid(),
-						payment.getTradeUuid(),
-						payment.getProductNameSnapshot(),
-						payment.getAmount(),
-						stripeIdempotencyKey(payment.getPaymentUuid())));
+		try {
+			return stripeCheckoutPort.createCheckoutSession(
+					new CreateCheckoutSessionCommand(
+							payment.getPaymentUuid(),
+							payment.getTradeUuid(),
+							payment.getProductNameSnapshot(),
+							payment.getAmount(),
+							stripeIdempotencyKey(payment.getPaymentUuid())));
+		} catch (CheckoutSessionCreationInProgressException inProgress) {
+			// 선행 요청의 Session 연결을 기다린다. 멱등 키를 바꾸거나 create를 반복하지 않는다.
+			return waitForPeerAttachedSession(payment.getPaymentUuid());
+		}
+	}
+
+	/**
+	 * Stripe create를 다시 호출하지 않고, 짧은 TX 밖 조회만으로 선행 커밋을 확인한다.
+	 * REPEATABLE READ 스냅샷에 묶이지 않도록 대기 중 DB 트랜잭션을 유지하지 않는다.
+	 */
+	private CheckoutSessionResult waitForPeerAttachedSession(UUID paymentUuid) {
+		for (int attempt = 0; attempt < SESSION_WAIT_MAX_ATTEMPTS; attempt++) {
+			sleepQuietly(SESSION_WAIT_INTERVAL_MS);
+
+			Payment current = paymentRepositoryPort
+					.findByPaymentUuid(paymentUuid)
+					.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
+
+			if (current.getStatus() == PaymentStatus.SUCCEEDED
+					|| current.getStatus() == PaymentStatus.REFUNDED) {
+				throw new BusinessException(ErrorCode.ACTIVE_PAYMENT_EXISTS);
+			}
+			if (current.getStatus() == PaymentStatus.FAILED
+					|| current.getStatus() == PaymentStatus.CANCELED) {
+				throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+			}
+
+			if (current.getProviderSessionId() != null) {
+				return requireOpenCheckoutSession(current.getProviderSessionId());
+			}
+
+			// READY인데 Session이 아직 없음 → 계속 대기
+			// Intent-only PROCESSING 등으로 Session 생성이 막힌 경우 즉시 거절
+			if (!current.canCreateCheckoutSession()) {
+				throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+			}
+		}
+
+		// 선행 요청 실패·지연: 클라이언트가 동일 멱등 키로 재시도할 수 있는 일시 오류
+		throw new BusinessException(ErrorCode.BAD_GATEWAY);
+	}
+
+	private CheckoutSessionResult requireOpenCheckoutSession(String sessionId) {
+		CheckoutSessionResult existing = stripeCheckoutPort
+				.retrieveCheckoutSession(sessionId)
+				.orElseThrow(() -> new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE));
+		if (!existing.isOpen() || existing.checkoutUrl() == null || existing.checkoutUrl().isBlank()) {
+			throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+		}
+		return existing;
 	}
 
 	private void attachSession(UUID paymentUuid, String sessionId) {
@@ -210,6 +286,15 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				paymentRepositoryPort.update(current, change);
 			}
 		});
+	}
+
+	private void sleepQuietly(long millis) {
+		try {
+			sleeper.sleep(millis);
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new BusinessException(ErrorCode.BAD_GATEWAY);
+		}
 	}
 
 	private static void validateCommand(CreatePaymentCommand command) {
