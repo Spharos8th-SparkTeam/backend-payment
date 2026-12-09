@@ -352,6 +352,16 @@ public class Payment {
 		return status.blocksNewAttempt();
 	}
 
+	/**
+	 * Checkout Session을 새로 만들 수 있는 상태인지.
+	 * READY 이고 Session/Intent 식별자가 모두 없을 때만 true.
+	 */
+	public boolean canCreateCheckoutSession() {
+		return status == PaymentStatus.READY
+				&& providerSessionId == null
+				&& providerIntentId == null;
+	}
+
 	private void assertProviderAmountMatches(BigDecimal providerAmount, String providerCurrencyCode) {
 		if (!amount.matchesProvider(providerAmount, providerCurrencyCode)) {
 			throw new PaymentAmountMismatchException("PG 결제 금액 또는 통화가 요청 정보와 일치하지 않습니다.");

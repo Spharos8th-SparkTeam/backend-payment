@@ -300,6 +300,33 @@ class PaymentControllerTest {
 				.andExpect(jsonPath("$.code").value(ErrorCode.ACTIVE_PAYMENT_EXISTS.getCode()));
 	}
 
+	@Test
+	@DisplayName("미지원 결제 수단은 INVALID_PAYMENT_REQUEST(400)를 반환한다")
+	void createPaymentUnsupportedMethodReturnsBadRequest() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(createPaymentUseCase.createPayment(any(CreatePaymentCommand.class)))
+				.thenThrow(new BusinessException(ErrorCode.INVALID_PAYMENT_REQUEST));
+
+		mockMvc.perform(post("/api/v1/payments")
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString())
+						.header(LoginMember.INTERNAL_TOKEN_HEADER, INTERNAL_TOKEN)
+						.header(PaymentController.IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content(
+								"""
+								{
+								  "tradeUuid": "%s",
+								  "methodCode": "PAYPAL",
+								  "termsCode": "PURCHASE_TERMS",
+								  "termsVersion": "v1",
+								  "termsAgreed": true
+								}
+								"""
+										.formatted(TRADE_UUID)))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.code").value(ErrorCode.INVALID_PAYMENT_REQUEST.getCode()));
+	}
+
 	private static void assertThatCommand(CreatePaymentCommand command) {
 		assertThat(command.buyerUuid()).isEqualTo(MEMBER_UUID);
 		assertThat(command.internalToken()).isEqualTo(INTERNAL_TOKEN);

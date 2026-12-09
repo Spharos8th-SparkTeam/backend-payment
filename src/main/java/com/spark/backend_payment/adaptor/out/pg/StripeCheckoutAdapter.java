@@ -6,15 +6,22 @@ import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.config.StripeProperties;
 import com.stripe.StripeClient;
 import com.stripe.exception.ApiConnectionException;
+import com.stripe.exception.AuthenticationException;
+import com.stripe.exception.PermissionException;
+import com.stripe.exception.RateLimitException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.checkout.Session;
 import com.stripe.param.checkout.SessionCreateParams;
 import java.util.Optional;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 @Component
 public class StripeCheckoutAdapter implements StripeCheckoutPort {
+
+	private static final Logger log = LoggerFactory.getLogger(StripeCheckoutAdapter.class);
 
 	private final StripeClient stripeClient;
 	private final StripeProperties stripeProperties;
@@ -72,8 +79,14 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 									.build());
 			return toResult(session);
 		} catch (ApiConnectionException exception) {
+			log.warn("Stripe Checkout Session 생성 연결 실패. type={}", exception.getClass().getSimpleName());
 			throw new BusinessException(ErrorCode.BAD_GATEWAY);
 		} catch (StripeException exception) {
+			log.warn(
+					"Stripe Checkout Session 생성 실패. type={}, status={}, code={}",
+					exception.getClass().getSimpleName(),
+					exception.getStatusCode(),
+					exception.getCode());
 			throw new BusinessException(ErrorCode.BAD_GATEWAY);
 		}
 	}
@@ -83,11 +96,58 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 		try {
 			Session session = stripeClient.v1().checkout().sessions().retrieve(sessionId);
 			return Optional.of(toResult(session));
-		} catch (ApiConnectionException exception) {
-			throw new BusinessException(ErrorCode.BAD_GATEWAY);
 		} catch (StripeException exception) {
-			return Optional.empty();
+			ErrorCode errorCode = classifyRetrieveFailure(exception);
+			if (errorCode == null) {
+				return Optional.empty();
+			}
+			if (errorCode == ErrorCode.INTERNAL_SERVER_ERROR) {
+				log.error(
+						"Stripe Checkout Session 조회 인증/권한 실패. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+			} else {
+				log.warn(
+						"Stripe Checkout Session 조회 실패. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+			}
+			throw new BusinessException(errorCode);
 		}
+	}
+
+	/**
+	 * Session 조회 실패 매핑. {@code null} 이면 Session 부재(Optional.empty).
+	 * 429/5xx/연결 실패 → BAD_GATEWAY, 인증/권한 → INTERNAL_SERVER_ERROR.
+	 */
+	static ErrorCode classifyRetrieveFailure(StripeException exception) {
+		if (exception instanceof ApiConnectionException) {
+			return ErrorCode.BAD_GATEWAY;
+		}
+		if (exception instanceof RateLimitException) {
+			return ErrorCode.BAD_GATEWAY;
+		}
+		if (exception instanceof AuthenticationException || exception instanceof PermissionException) {
+			return ErrorCode.INTERNAL_SERVER_ERROR;
+		}
+		if (isResourceMissing(exception)) {
+			return null;
+		}
+		Integer statusCode = exception.getStatusCode();
+		if (statusCode != null && (statusCode == 429 || statusCode >= 500)) {
+			return ErrorCode.BAD_GATEWAY;
+		}
+		return ErrorCode.BAD_GATEWAY;
+	}
+
+	static boolean isResourceMissing(StripeException exception) {
+		Integer statusCode = exception.getStatusCode();
+		if (statusCode != null && statusCode == 404) {
+			return true;
+		}
+		return "resource_missing".equals(exception.getCode());
 	}
 
 	private String buildSuccessUrl(UUID paymentUuid) {

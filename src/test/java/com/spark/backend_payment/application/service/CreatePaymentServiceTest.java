@@ -214,16 +214,17 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
-	@DisplayName("활성 결제가 있으면 신규 생성을 거절한다")
+	@DisplayName("다른 멱등 키의 활성 결제가 있으면 신규 생성을 거절한다")
 	void blocksActivePayment() {
 		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
 		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
 				.thenReturn(Optional.of(payableTrade()));
 		when(paymentRepositoryPort.findByTradeUuid(TRADE))
-				.thenReturn(List.of(processingPaymentWithSession()));
+				.thenReturn(List.of(processingPaymentWithSession("other-idem-key")));
 
 		assertThatThrownBy(() -> service.createPayment(command()))
 				.isInstanceOf(ActivePaymentExistsException.class);
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
 	}
 
 	@Test
@@ -277,6 +278,121 @@ class CreatePaymentServiceTest {
 		verify(paymentRepositoryPort, never()).findByIdempotencyKey(any());
 	}
 
+	@Test
+	@DisplayName("CARD 이외 결제 수단은 원장·Stripe 호출 없이 INVALID_PAYMENT_REQUEST다")
+	void rejectsUnsupportedPaymentMethod() {
+		CreatePaymentCommand paypal = new CreatePaymentCommand(
+				BUYER,
+				INTERNAL_TOKEN,
+				IDEMPOTENCY,
+				TRADE,
+				PaymentMethod.PAYPAL,
+				"PAYMENT",
+				"2026-01",
+				true);
+
+		assertThatThrownBy(() -> service.createPayment(paypal))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_REQUEST);
+
+		verify(paymentRepositoryPort, never()).findByIdempotencyKey(any());
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(tradeQueryPort, never()).findPayableTrade(any(), any(), any());
+	}
+
+	@Test
+	@DisplayName("PROCESSING + Intent만 있는 결제는 신규 Checkout Session을 만들지 않는다")
+	void rejectsCheckoutSessionWhenProcessingWithIntentOnly() {
+		Payment existing = processingPaymentWithIntentOnly();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
+	}
+
+	@Test
+	@DisplayName("멱등 INSERT 충돌 후 동일 키 결제를 재사용한다")
+	void reclaimsAfterIdempotencyInsertConflict() {
+		Payment existing = readyPayment(UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY))
+				.thenReturn(Optional.empty())
+				.thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		org.mockito.Mockito.doThrow(new IdempotencyKeyConflictException("duplicate key"))
+				.when(paymentRepositoryPort)
+				.insert(any(), any());
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_test_reclaim", "https://checkout.stripe.com/c/pay/cs_test_reclaim", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(existing));
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(existing.getPaymentUuid());
+					payment.attachCheckoutSession("cs_test_reclaim", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+
+		CreatePaymentResult result = service.createPayment(command());
+
+		assertThat(result.reused()).isTrue();
+		assertThat(result.paymentUuid()).isEqualTo(existing.getPaymentUuid());
+		assertThat(result.checkoutUrl()).contains("cs_test_reclaim");
+		verify(stripeCheckoutPort).createCheckoutSession(any());
+	}
+
+	@Test
+	@DisplayName("활성 결제 검사에서 동일 멱등 키를 발견하면 재사용한다")
+	void reusesWhenActivePaymentHasSameIdempotencyKey() {
+		Payment existing = readyPayment(UUID.fromString("cccccccc-cccc-cccc-cccc-cccccccccccc"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of(existing));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_test_active", "https://checkout.stripe.com/c/pay/cs_test_active", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(existing));
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(existing.getPaymentUuid());
+					payment.attachCheckoutSession("cs_test_active", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+
+		CreatePaymentResult result = service.createPayment(command());
+
+		assertThat(result.reused()).isTrue();
+		assertThat(result.paymentUuid()).isEqualTo(existing.getPaymentUuid());
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("Stripe Session 조회 장애 시 신규 Session을 만들지 않는다")
+	void doesNotCreateSessionWhenRetrieveFails() {
+		Payment existing = processingPaymentWithSession();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(stripeCheckoutPort.retrieveCheckoutSession("cs_test_1"))
+				.thenThrow(new BusinessException(ErrorCode.BAD_GATEWAY));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+	}
+
 	private static CreatePaymentCommand command() {
 		return new CreatePaymentCommand(
 				BUYER,
@@ -321,9 +437,52 @@ class CreatePaymentServiceTest {
 	}
 
 	private static Payment processingPaymentWithSession() {
-		Payment payment = readyPayment(UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+		return processingPaymentWithSession(IDEMPOTENCY);
+	}
+
+	private static Payment processingPaymentWithSession(String idempotencyKey) {
+		Payment payment = Payment.create(
+						UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+						TRADE,
+						BUYER,
+						PRODUCT,
+						Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+						PaymentMethod.CARD,
+						PaymentProvider.STRIPE,
+						"Nike Dunk Low",
+						"PAYMENT",
+						"2026-01",
+						Instant.parse("2026-01-01T00:00:00Z"),
+						idempotencyKey,
+						PaymentChangeSource.USER)
+				.payment();
 		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
 		return payment;
+	}
+
+	private static Payment processingPaymentWithIntentOnly() {
+		return Payment.restore(
+				UUID.fromString("dddddddd-dddd-dddd-dddd-dddddddddddd"),
+				TRADE,
+				BUYER,
+				PRODUCT,
+				Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"Nike Dunk Low",
+				"PAYMENT",
+				"2026-01",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				IDEMPOTENCY,
+				com.spark.backend_payment.domain.model.PaymentStatus.PROCESSING,
+				null,
+				"pi_existing_1",
+				null,
+				null,
+				null,
+				null,
+				null,
+				null);
 	}
 
 }

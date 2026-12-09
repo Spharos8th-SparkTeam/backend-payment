@@ -202,6 +202,40 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("READY이고 Session/Intent가 없을 때만 Checkout Session 생성이 가능하다")
+	void canCreateCheckoutSessionOnlyWhenReadyWithoutIds() {
+		Payment ready = newPayment();
+		assertThat(ready.canCreateCheckoutSession()).isTrue();
+
+		ready.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+		assertThat(ready.canCreateCheckoutSession()).isFalse();
+
+		Payment intentOnly = Payment.restore(
+				PAYMENT_UUID,
+				TRADE_UUID,
+				BUYER_UUID,
+				PRODUCT_UUID,
+				AMOUNT,
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"상품",
+				"PURCHASE_TERMS",
+				"v1",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				"idem-1",
+				PaymentStatus.PROCESSING,
+				null,
+				INTENT_ID,
+				null,
+				null,
+				null,
+				null,
+				null,
+				null);
+		assertThat(intentOnly.canCreateCheckoutSession()).isFalse();
+	}
+
+	@Test
 	@DisplayName("같은 PG 결제 의도로 다시 PROCESSING 처리하면 이력 없이 무시한다")
 	void ignoresDuplicateMarkProcessing() {
 		Payment payment = paymentIn(PaymentStatus.PROCESSING);
