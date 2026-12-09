@@ -23,5 +23,13 @@ public interface StripeCheckoutPort {
 		public boolean isOpen() {
 			return "open".equalsIgnoreCase(status);
 		}
+
+		public boolean isExpired() {
+			return "expired".equalsIgnoreCase(status);
+		}
+
+		public boolean isComplete() {
+			return "complete".equalsIgnoreCase(status);
+		}
 	}
 }

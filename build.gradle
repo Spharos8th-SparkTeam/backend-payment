@@ -84,16 +84,10 @@ spotless {
 
 tasks.named('bootRun') {
 	workingDir = rootProject.projectDir
-	jvmArgs = [
-		'-Dfile.encoding=UTF-8',
-		'-Dsun.stdout.encoding=UTF-8',
-		'-Dsun.stderr.encoding=UTF-8',
-		'-Duser.language=ko',
-		'-Duser.country=KR',
-	]
 	doFirst {
 		def envFile = file('.env')
 		if (envFile.exists()) {
+			// .env 파일 바이트를 UTF-8로 해석한다 (JVM 전역 인코딩 강제와 무관).
 			envFile.eachLine('UTF-8') { line ->
 				def trimmed = line.trim()
 				if (!trimmed || trimmed.startsWith('#') || !trimmed.contains('=')) {
@@ -112,10 +106,4 @@ tasks.named('test') {
 	useJUnitPlatform()
 	// file:.env 는 작업 디렉터리 기준이므로 모듈 루트에서 테스트를 실행한다.
 	workingDir = rootProject.projectDir
-	jvmArgs = [
-		'-Dfile.encoding=UTF-8',
-		'-Dsun.stdout.encoding=UTF-8',
-		'-Dsun.stderr.encoding=UTF-8',
-	]
-	systemProperty 'file.encoding', 'UTF-8'
 }

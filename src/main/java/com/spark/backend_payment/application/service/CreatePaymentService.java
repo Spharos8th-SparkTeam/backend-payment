@@ -12,6 +12,7 @@ import com.spark.backend_payment.application.port.out.TradeQueryPort.TradeSnapsh
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.domain.exception.ActivePaymentExistsException;
+import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.model.CurrencyCode;
 import com.spark.backend_payment.domain.model.Money;
@@ -35,6 +36,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	private static final String PAYABLE_PHASE = "AWAITING_PAYMENT";
 	private static final String PAYABLE_PAYMENT_STATUS = "PENDING";
 	private static final BigDecimal STRIPE_MIN_USD = new BigDecimal("0.50");
+	private static final String EXPIRED_SESSION_CANCEL_REASON = "Stripe Checkout Session expired";
 
 	/**
 	 * Stripe 멱등 키 처리 중 충돌 후 선행 Session 연결을 기다리는 정책.
@@ -108,8 +110,12 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		}
 		if (existing.getStatus() == PaymentStatus.FAILED
 				|| existing.getStatus() == PaymentStatus.CANCELED) {
+			// 동일 멱등 키로는 신규 결제를 만들지 않는다.
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
+
+		// 금액 스냅샷은 유지하고, 거래 payable 여부만 재검증한다.
+		assertTradeStillPayable(command);
 
 		CheckoutSessionResult session = ensureCheckoutSession(existing);
 		Payment refreshed = paymentRepositoryPort
@@ -119,9 +125,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	}
 
 	private CreatePaymentResult createNewPayment(CreatePaymentCommand command) {
-		TradeSnapshot trade = tradeQueryPort
-				.findPayableTrade(command.tradeUuid(), command.buyerUuid(), command.internalToken())
-				.orElseThrow(() -> new BusinessException(ErrorCode.TRADE_NOT_FOUND));
+		TradeSnapshot trade = loadPayableTrade(command);
 		assertPayableTrade(trade, command.buyerUuid());
 
 		Money amount = resolveAmount(trade);
@@ -132,11 +136,13 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				.findFirst();
 		if (activePayment.isPresent()) {
 			Payment existing = activePayment.get();
-			// 동일 멱등 키 동시 요청: 활성 검사에서 선행 결제를 본 경우 재사용으로 수렴
 			if (command.idempotencyKey().equals(existing.getIdempotencyKey())) {
 				return reuseExistingPayment(existing, command);
 			}
-			throw new ActivePaymentExistsException("이미 진행 중이거나 완료된 결제가 있습니다.");
+			// 다른 멱등 키: 기존 Session이 expired 로 확정되면 슬롯 해제 후 신규 진행
+			if (!tryReleaseExpiredActivePayment(existing)) {
+				throw new ActivePaymentExistsException("이미 진행 중이거나 완료된 결제가 있습니다.");
+			}
 		}
 
 		UUID paymentUuid = UUID.randomUUID();
@@ -186,21 +192,27 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 
 	private CreatePaymentResult reclaimAfterActiveTradeConflict(
 			CreatePaymentCommand command, ActivePaymentExistsException activeExists) {
-		// active_trade UNIQUE 충돌 후, 동일 멱등 키 행이 보이면 재사용(동시성 경계)
 		Optional<Payment> byKey = paymentRepositoryPort.findByIdempotencyKey(command.idempotencyKey());
 		if (byKey.isPresent()) {
 			return reuseExistingPayment(byKey.get(), command);
+		}
+
+		Optional<Payment> active = paymentRepositoryPort.findByTradeUuid(command.tradeUuid()).stream()
+				.filter(Payment::blocksNewAttempt)
+				.findFirst();
+		if (active.isPresent() && tryReleaseExpiredActivePayment(active.get())) {
+			// 만료 슬롯 해제 후 동일 요청으로 신규 생성을 다시 시도한다.
+			return createNewPayment(command);
 		}
 		throw activeExists;
 	}
 
 	private CheckoutSessionResult ensureCheckoutSession(Payment payment) {
 		if (payment.getProviderSessionId() != null) {
-			return requireOpenCheckoutSession(payment.getProviderSessionId());
+			return requireOpenCheckoutSession(payment);
 		}
 
 		if (!payment.canCreateCheckoutSession()) {
-			// Intent만 있는 PROCESSING 등: 신규 Session 생성 금지 (중복 결제 방지)
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
 
@@ -226,15 +238,10 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 							payment.getAmount(),
 							stripeIdempotencyKey(payment.getPaymentUuid())));
 		} catch (CheckoutSessionCreationInProgressException inProgress) {
-			// 선행 요청의 Session 연결을 기다린다. 멱등 키를 바꾸거나 create를 반복하지 않는다.
 			return waitForPeerAttachedSession(payment.getPaymentUuid());
 		}
 	}
 
-	/**
-	 * Stripe create를 다시 호출하지 않고, 짧은 TX 밖 조회만으로 선행 커밋을 확인한다.
-	 * REPEATABLE READ 스냅샷에 묶이지 않도록 대기 중 DB 트랜잭션을 유지하지 않는다.
-	 */
 	private CheckoutSessionResult waitForPeerAttachedSession(UUID paymentUuid) {
 		for (int attempt = 0; attempt < SESSION_WAIT_MAX_ATTEMPTS; attempt++) {
 			sleepQuietly(SESSION_WAIT_INTERVAL_MS);
@@ -253,28 +260,117 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			}
 
 			if (current.getProviderSessionId() != null) {
-				return requireOpenCheckoutSession(current.getProviderSessionId());
+				return requireOpenCheckoutSession(current);
 			}
 
-			// READY인데 Session이 아직 없음 → 계속 대기
-			// Intent-only PROCESSING 등으로 Session 생성이 막힌 경우 즉시 거절
 			if (!current.canCreateCheckoutSession()) {
 				throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 			}
 		}
 
-		// 선행 요청 실패·지연: 클라이언트가 동일 멱등 키로 재시도할 수 있는 일시 오류
 		throw new BusinessException(ErrorCode.BAD_GATEWAY);
 	}
 
-	private CheckoutSessionResult requireOpenCheckoutSession(String sessionId) {
+	/**
+	 * open Session만 재사용한다. expired 확정 시에만 원장을 CANCELED로 커밋한 뒤 예외를 던진다.
+	 * complete·조회 실패·불확실 상태는 취소하지 않는다.
+	 */
+	private CheckoutSessionResult requireOpenCheckoutSession(Payment payment) {
+		String sessionId = payment.getProviderSessionId();
+		if (sessionId == null || sessionId.isBlank()) {
+			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+		}
+
 		CheckoutSessionResult existing = stripeCheckoutPort
 				.retrieveCheckoutSession(sessionId)
 				.orElseThrow(() -> new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE));
+
+		if (existing.isExpired()) {
+			cancelExpiredCheckoutPayment(payment.getPaymentUuid(), sessionId);
+			throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+		}
+		if (existing.isComplete()) {
+			throw new BusinessException(ErrorCode.ACTIVE_PAYMENT_EXISTS);
+		}
 		if (!existing.isOpen() || existing.checkoutUrl() == null || existing.checkoutUrl().isBlank()) {
 			throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
 		}
 		return existing;
+	}
+
+	/**
+	 * 다른 멱등 키 요청이 활성 결제를 만났을 때, Session expired 가 확정되면 슬롯을 해제한다.
+	 * Session 미연결·complete·조회 실패는 해제하지 않는다.
+	 */
+	private boolean tryReleaseExpiredActivePayment(Payment active) {
+		if (active.getStatus() == PaymentStatus.FAILED
+				|| active.getStatus() == PaymentStatus.CANCELED) {
+			return true;
+		}
+		if (active.getProviderSessionId() == null || active.getProviderSessionId().isBlank()) {
+			// Session 생성 중 복구 정책 유지: 임의 취소하지 않는다.
+			return false;
+		}
+
+		Optional<CheckoutSessionResult> retrieved = stripeCheckoutPort.retrieveCheckoutSession(
+				active.getProviderSessionId());
+		if (retrieved.isEmpty()) {
+			// 조회 결과 불확실 — 취소하지 않는다.
+			return false;
+		}
+
+		CheckoutSessionResult session = retrieved.get();
+		if (session.isComplete()) {
+			return false;
+		}
+		if (!session.isExpired()) {
+			return false;
+		}
+
+		cancelExpiredCheckoutPayment(active.getPaymentUuid(), active.getProviderSessionId());
+		Payment latest = paymentRepositoryPort
+				.findByPaymentUuid(active.getPaymentUuid())
+				.orElse(active);
+		return latest.getStatus() == PaymentStatus.CANCELED;
+	}
+
+	/**
+	 * Stripe 호출 밖에 둔 짧은 TX로 CANCELED 전이·이력을 커밋한다.
+	 * 이후 BusinessException 이 나더라도 이미 커밋된 취소는 롤백되지 않는다.
+	 */
+	private void cancelExpiredCheckoutPayment(UUID paymentUuid, String expectedSessionId) {
+		try {
+			transactionTemplate.executeWithoutResult(status -> {
+				Payment current = paymentRepositoryPort
+						.findByPaymentUuidForUpdate(paymentUuid)
+						.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
+
+				if (current.getStatus() == PaymentStatus.CANCELED) {
+					return;
+				}
+				if (current.getProviderSessionId() == null
+						|| !expectedSessionId.equals(current.getProviderSessionId())) {
+					return;
+				}
+				if (current.getStatus() != PaymentStatus.READY
+						&& current.getStatus() != PaymentStatus.PROCESSING) {
+					return;
+				}
+
+				PaymentStatusChange change = current
+						.cancel(EXPIRED_SESSION_CANCEL_REASON, PaymentChangeSource.SYSTEM, Instant.now())
+						.orElse(null);
+				if (change != null) {
+					paymentRepositoryPort.update(current, change);
+				}
+			});
+		} catch (ConcurrentPaymentUpdateException concurrent) {
+			Payment latest = paymentRepositoryPort.findByPaymentUuid(paymentUuid).orElse(null);
+			if (latest != null && latest.getStatus() == PaymentStatus.CANCELED) {
+				return;
+			}
+			throw concurrent;
+		}
 	}
 
 	private void attachSession(UUID paymentUuid, String sessionId) {
@@ -288,6 +384,17 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				paymentRepositoryPort.update(current, change);
 			}
 		});
+	}
+
+	private void assertTradeStillPayable(CreatePaymentCommand command) {
+		TradeSnapshot trade = loadPayableTrade(command);
+		assertPayableTrade(trade, command.buyerUuid());
+	}
+
+	private TradeSnapshot loadPayableTrade(CreatePaymentCommand command) {
+		return tradeQueryPort
+				.findPayableTrade(command.tradeUuid(), command.buyerUuid(), command.internalToken())
+				.orElseThrow(() -> new BusinessException(ErrorCode.TRADE_NOT_FOUND));
 	}
 
 	private void sleepQuietly(long millis) {
@@ -316,7 +423,6 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		if (!command.termsAgreed()) {
 			throw new BusinessException(ErrorCode.INVALID_INPUT_VALUE);
 		}
-		// 이번 릴리스 Checkout Sessions는 CARD만 지원. 원장/Stripe 호출 전에 거절한다.
 		if (command.method() != PaymentMethod.CARD) {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_REQUEST);
 		}
@@ -334,11 +440,13 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	}
 
 	private static Money resolveAmount(TradeSnapshot trade) {
-		BigDecimal product = trade.productPriceAmount();
+		if (trade.productPriceAmount() == null) {
+			throw new BusinessException(ErrorCode.INVALID_PAYMENT_REQUEST);
+		}
 		BigDecimal delivery = trade.deliveryFeeAmount() == null
 				? BigDecimal.ZERO
 				: trade.deliveryFeeAmount();
-		return Money.of(product.add(delivery), CurrencyCode.USD);
+		return Money.of(trade.productPriceAmount().add(delivery), CurrencyCode.USD);
 	}
 
 	private static void assertStripeMinimum(Money amount) {
