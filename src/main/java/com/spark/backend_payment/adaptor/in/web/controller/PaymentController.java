@@ -1,19 +1,32 @@
 package com.spark.backend_payment.adaptor.in.web.controller;
 
 import com.spark.backend_payment.adaptor.in.web.auth.LoginMember;
+import com.spark.backend_payment.adaptor.in.web.request.CreatePaymentRequest;
+import com.spark.backend_payment.adaptor.in.web.response.CreatePaymentResponse;
 import com.spark.backend_payment.adaptor.in.web.response.PaymentDetailResponse;
+import com.spark.backend_payment.application.port.in.CreatePaymentResult;
+import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
+import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
 import com.spark.backend_payment.application.port.in.GetPaymentDetailUseCase;
 import com.spark.backend_payment.application.port.in.PaymentDetailResult;
+import com.spark.backend_payment.common.error.BusinessException;
+import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.response.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
 import java.time.Instant;
 import java.util.UUID;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -23,12 +36,61 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/payments")
 public class PaymentController {
 
+	public static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+
 	private final GetPaymentDetailUseCase getPaymentDetailUseCase;
+	private final CreatePaymentUseCase createPaymentUseCase;
 	private final LoginMember loginMember;
 
-	public PaymentController(GetPaymentDetailUseCase getPaymentDetailUseCase, LoginMember loginMember) {
+	public PaymentController(
+			GetPaymentDetailUseCase getPaymentDetailUseCase,
+			CreatePaymentUseCase createPaymentUseCase,
+			LoginMember loginMember) {
 		this.getPaymentDetailUseCase = getPaymentDetailUseCase;
+		this.createPaymentUseCase = createPaymentUseCase;
 		this.loginMember = loginMember;
+	}
+
+	@Operation(summary = "결제 요청 생성", description = "Stripe Checkout Session을 생성하고 checkoutUrl을 반환한다.")
+	@PostMapping
+	public ResponseEntity<ApiResponse<CreatePaymentResponse>> createPayment(
+			@Valid @RequestBody CreatePaymentRequest request,
+			@Parameter(
+							name = LoginMember.MEMBER_UUID_HEADER,
+							description = "Gateway가 전달하는 인증된 회원 UUID",
+							required = true,
+							in = ParameterIn.HEADER,
+							schema = @Schema(type = "string", format = "uuid"))
+					@RequestHeader(LoginMember.MEMBER_UUID_HEADER)
+					UUID memberUuid,
+			@Parameter(
+							name = IDEMPOTENCY_KEY_HEADER,
+							description = "결제 요청 멱등 키",
+							required = true,
+							in = ParameterIn.HEADER)
+					@RequestHeader(IDEMPOTENCY_KEY_HEADER)
+					String idempotencyKey,
+			HttpServletRequest httpServletRequest) {
+		UUID authenticatedMemberUuid = loginMember.requireMatching(memberUuid);
+		String internalToken = httpServletRequest.getHeader(LoginMember.INTERNAL_TOKEN_HEADER);
+		if (internalToken == null || internalToken.isBlank()) {
+			throw new BusinessException(ErrorCode.UNAUTHORIZED);
+		}
+
+		CreatePaymentResult result = createPaymentUseCase.createPayment(
+				new CreatePaymentCommand(
+						authenticatedMemberUuid,
+						internalToken,
+						idempotencyKey,
+						request.tradeUuid(),
+						request.methodCode(),
+						request.termsCode(),
+						request.termsVersion(),
+						Boolean.TRUE.equals(request.termsAgreed())));
+
+		HttpStatus status = result.reused() ? HttpStatus.OK : HttpStatus.CREATED;
+		return ResponseEntity.status(status)
+				.body(ApiResponse.success(CreatePaymentResponse.from(result)));
 	}
 
 	@Operation(summary = "결제 상세 조회", description = "구매자 본인의 결제 상세 정보를 조회한다.")

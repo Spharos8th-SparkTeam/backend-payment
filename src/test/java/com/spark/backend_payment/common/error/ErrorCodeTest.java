@@ -48,7 +48,7 @@ class ErrorCodeTest {
     @Test
     @DisplayName("정의된 ErrorCode 개수가 예상과 일치한다")
     void definedErrorCodeCount() {
-        assertThat(Arrays.asList(ErrorCode.values())).hasSize(17);
+        assertThat(Arrays.asList(ErrorCode.values())).hasSize(23);
     }
 
     private boolean isCodeInRange(int httpStatus, int code) {

@@ -5,6 +5,7 @@ import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentJpaReposito
 import com.spark.backend_payment.adaptor.out.mysql.repository.PaymentStatusLogJpaRepository;
 import com.spark.backend_payment.application.port.out.PaymentLoad;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
+import com.spark.backend_payment.domain.exception.ActivePaymentExistsException;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.model.Payment;
@@ -24,6 +25,7 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 
 	// MySQL: UNIQUE(idempotency_key) 인덱스명. 다른 UNIQUE와 구분한다.
 	private static final String IDEMPOTENCY_KEY_INDEX = "idempotency_key";
+	private static final String ACTIVE_TRADE_INDEX = "uk_payment_active_trade";
 
 	private final PaymentJpaRepository paymentJpaRepository;
 	private final PaymentStatusLogJpaRepository paymentStatusLogJpaRepository;
@@ -70,6 +72,7 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 					payment.getPaymentUuid().toString(),
 					expectedStatus,
 					payment.getStatus(),
+					payment.getProviderSessionId(),
 					payment.getProviderIntentId(),
 					payment.getProviderChargeId(),
 					payment.getApprovedAt(),
@@ -136,6 +139,9 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 			DataIntegrityViolationException exception) {
 		if (MysqlDuplicateKeySupport.isViolationOf(exception, IDEMPOTENCY_KEY_INDEX)) {
 			return new IdempotencyKeyConflictException("결제 저장 중 멱등 키 유일성 제약을 위반했습니다.");
+		}
+		if (MysqlDuplicateKeySupport.isViolationOf(exception, ACTIVE_TRADE_INDEX)) {
+			return new ActivePaymentExistsException("이미 진행 중이거나 완료된 결제가 있습니다.");
 		}
 		return exception;
 	}

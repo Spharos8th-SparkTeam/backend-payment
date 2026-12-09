@@ -40,6 +40,7 @@ class PaymentEntityMapperTest {
 				now,
 				"idem-1",
 				PaymentStatus.PROCESSING,
+				"cs_test_1",
 				"pi_1",
 				null,
 				null,
@@ -53,8 +54,10 @@ class PaymentEntityMapperTest {
 
 		assertThat(restored.getPaymentUuid()).isEqualTo(payment.getPaymentUuid());
 		assertThat(restored.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(restored.getProviderSessionId()).isEqualTo("cs_test_1");
 		assertThat(restored.getProviderIntentId()).isEqualTo("pi_1");
 		assertThat(restored.getAmount()).isEqualTo(payment.getAmount());
+		assertThat(entity.getProviderSessionId()).isEqualTo("cs_test_1");
 		assertThat(entity.getCurrencyCode()).isEqualTo("USD");
 	}
 
@@ -97,6 +100,7 @@ class PaymentEntityMapperTest {
 				null,
 				null,
 				null,
+				null,
 				null);
 		PaymentEntity entity = mapper.toEntity(ready);
 
@@ -114,6 +118,7 @@ class PaymentEntityMapperTest {
 				ready.getTermsAgreedAt(),
 				ready.getIdempotencyKey(),
 				PaymentStatus.SUCCEEDED,
+				null,
 				"pi_1",
 				"ch_1",
 				now,

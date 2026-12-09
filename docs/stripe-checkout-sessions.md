@@ -1,0 +1,147 @@
+# Stripe Checkout Sessions 결제 요청
+
+Issue: [#15](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/15)
+
+## 선택 이유
+
+- Hosted Checkout으로 PCI 범위를 Stripe 쪽으로 유지한다.
+- 중고거래 상품별 금액·상품명을 `price_data`로 동적 전달한다.
+- Embedded Checkout / Payment Element / Payment Links는 사용하지 않는다.
+
+## PaymentIntent 방식과의 차이
+
+| 항목 | PaymentIntent | Checkout Sessions (이번) |
+|---|---|---|
+| 클라이언트 연동 | `clientSecret` | `checkoutUrl` 리다이렉트 |
+| 생성 직후 Intent ID | 있음 | 없을 수 있음 |
+| 내부 상태 | Intent 연결 시 PROCESSING | Session 연결 시 PROCESSING |
+| 저장 식별자 | `provider_intent_id` | `provider_session_id` (+ 이후 Intent/Charge) |
+
+## 처리 흐름
+
+1. Gateway 인증 (`X-Member-UUID`, `X-Internal-Token`) + `Idempotency-Key`
+2. 멱등키 선조회 → 있으면 **거래 payable 재검증** 후 open Session 재사용(200)
+3. 없으면 구매 서비스 `GET /api/v1/orders/{tradeId}` 조회
+4. `AWAITING_PAYMENT` + `PENDING` + 구매자 일치 + `paidAt == null`
+5. 금액 = `productPriceAmount + deliveryFeeAmount` (USD, 스냅샷 유지). Stripe 최소 `$0.50`
+6. 다른 멱등 키의 활성 결제가 expired Session이면 CANCELED로 슬롯 해제 후 신규 진행
+7. TX1: Payment READY 저장
+8. TX 밖: Stripe Checkout Session 생성
+9. TX2: `attachCheckoutSession` → PROCESSING + 이력
+10. 신규 201 / 멱등 재사용 200 + `checkoutUrl`
+
+Success/Cancel URL 도달만으로 성공·취소를 확정하지 않는다. 웹훅 전 내부 상태는 PROCESSING일 수 있다.
+
+### Session expired
+
+- Stripe 조회 결과가 `expired`로 **확정**된 경우에만 해당 결제를 `CANCELED`로 커밋한다.
+- 동일 멱등 키로는 신규 결제를 만들지 않는다 (`INVALID_PAYMENT_STATE` / `CHECKOUT_SESSION_UNAVAILABLE`).
+- 새 멱등 키로 요청하면 만료 슬롯 해제 후 재결제가 가능하다.
+- `complete`·조회 실패·타임아웃·Session 미연결은 임의 취소하지 않는다.
+
+### 아직 해결되지 않는 문제 (후속)
+
+거래 취소 후에도 **이미 발급된 Checkout URL**로 Stripe에서 결제할 수 있다.
+이번 PR은 API로 URL을 재발급하지 않도록 거래 재검증을 추가했지만, Hosted Checkout URL 강제 만료는
+구매 취소 ↔ 결제 Session expire 연동·웹훅 후속에서 처리한다.
+
+## API 예시
+
+`POST /api/v1/payments`
+
+Headers: `X-Member-UUID`, `X-Internal-Token`, `Idempotency-Key`
+
+```json
+{
+  "tradeUuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  "methodCode": "CARD",
+  "termsCode": "PAYMENT",
+  "termsVersion": "2026-01",
+  "termsAgreed": true
+}
+```
+
+Response `data`:
+
+```json
+{
+  "paymentUuid": "...",
+  "tradeUuid": "...",
+  "amount": 125.00,
+  "currencyCode": "USD",
+  "status": "PROCESSING",
+  "checkoutUrl": "https://checkout.stripe.com/..."
+}
+```
+
+## 환경변수
+
+| 이름 | 용도 |
+|---|---|
+| `STRIPE_SECRET_KEY` | Stripe Secret (Sandbox/Live) |
+| `STRIPE_CHECKOUT_SUCCESS_URL` | 프론트 Success URL (http/https) |
+| `STRIPE_CHECKOUT_CANCEL_URL` | 프론트 Cancel URL (http/https) |
+| `STRIPE_WEBHOOK_SECRET` | 후속 웹훅. **미설정이어도 결제 요청 기동 가능** |
+
+기동 시 Secret Key·Success URL·Cancel URL을 검증한다. 공백·비 http(s) URL이면 애플리케이션이 기동하지 않는다.
+
+### Config Server
+
+공통 `backend-payment.yml`: 기본값 없이 `${STRIPE_CHECKOUT_*}` 매핑.  
+로컬만 `backend-payment-local.yml`에 localhost 기본값.
+
+프론트 경로가 확정되면 아래 형태로 Secret에 넣는다. **경로 문자열은 프론트 확정 전 임의 고정하지 않는다.**
+
+| 환경 | 프론트 베이스 | Secret 예시 키 |
+|---|---|---|
+| Local | `http://localhost:3000` | `.env` / local yml 기본값 |
+| Dev | `https://dev-frontend-user-lemon.vercel.app` | `STRIPE_CHECKOUT_SUCCESS_URL_DEV` / `_CANCEL_URL_DEV` |
+| Prod | `https://www.respark.shop` | `STRIPE_CHECKOUT_SUCCESS_URL_PROD` / `_CANCEL_URL_PROD` |
+
+### GitHub Actions
+
+`gradle.yml` Dev/Prod 배포가 컨테이너에 주입:
+
+- `STRIPE_SECRET_KEY`
+- `STRIPE_CHECKOUT_SUCCESS_URL`
+- `STRIPE_CHECKOUT_CANCEL_URL`
+
+## DB 변경
+
+신규: `docs/database/payment-current.sql`  
+기존 DB: `docs/database/payment-alter-checkout-session.sql`
+
+- `provider_session_id VARCHAR(255) NULL` + `UNIQUE(provider_name, provider_session_id)`
+- `active_trade_uuid` GENERATED + `UNIQUE` 복구
+
+실제 Local/Dev/Prod 적용은 사용자가 수행한다. 이번 안전성 개선은 **스키마 변경 없음**.
+
+## 프론트 연동
+
+1. 결제 요청 API 호출 → `checkoutUrl`로 이동
+2. Success: `paymentUuid` 쿼리로 상세 조회 API 호출해 상태 확인
+3. Cancel: 동일하게 상세 조회로 확인 (자동 CANCELED 아님)
+4. Session 만료 후 재결제: **새 Idempotency-Key** 사용
+
+## Swagger Sandbox 테스트
+
+1. Config/`.env`에 Stripe test key와 URL 설정
+2. DB ALTER 적용
+3. `bootRun` 후 Swagger에서 `POST /api/v1/payments`
+4. 반환 URL로 Stripe 테스트 카드 결제
+5. 웹훅 미구현이므로 내부 상태는 자동 SUCCEEDED가 되지 않는다
+
+## Stripe 장애
+
+- **미생성 확정**(InvalidRequest·인증/권한 등): READY → FAILED, 이력·failedAt 저장, 활성 슬롯 해제. 동일 멱등 키 재생성 금지, 신규 멱등 키로 재결제 가능
+- **생성 여부 불확실**(연결 실패·타임아웃·429·5xx): READY 유지. 동일 멱등 키로 Session 복구 가능
+- 멱등 키 처리 중 충돌: 기존 재조회 복구 유지
+- Stripe Idempotency-Key: `checkout-session:{paymentUuid}` (무기한 보장 가정 금지)
+
+## 후속 작업
+
+- 거래 취소 시 Stripe Session 강제 expire 연동
+- 웹훅: `checkout.session.completed` / `expired`, `payment_intent.succeeded` / `payment_failed`
+- 취소·환불
+- Outbox / 구매 서비스 결과 전달
+- 약관 회원 API 재검증

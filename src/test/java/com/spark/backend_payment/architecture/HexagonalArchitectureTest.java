@@ -129,7 +129,8 @@ class HexagonalArchitectureTest {
                                         "..adaptor.out.pg..",
                                         "..adaptor.out.feign..",
                                         "org.springframework.cloud.openfeign..",
-                                        "feign..");
+                                        "feign..",
+                                        "com.stripe..");
 
                 rule.check(classes);
         }

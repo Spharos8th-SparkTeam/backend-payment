@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회 UseCase까지 구현된 상태다. 결제 생성/승인/취소/환불, PG 연동, Outbox 이벤트 전달은 아직 포함하지 않는다.
+현재는 도메인·영속성·결제 상세 조회·Stripe Checkout Sessions 결제 요청까지 구현된 상태다. 웹훅 승인/실패, 취소/환불, Outbox 이벤트 전달은 후속이다.
 
 ## 주요 기능
 
@@ -11,11 +11,12 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - MySQL(JPA) 영속성 (`ddl-auto: validate`)
 - 결제·환불 도메인 및 상태 전이
 - 결제·환불 Outbound Port / MySQL Adapter (상태 CAS, 멱등 키 충돌 변환)
+- 결제 요청 API (`POST /api/v1/payments`, Checkout Session → `checkoutUrl`)
 - 결제 상세 조회 API (`GET /api/v1/payments/{paymentUuid}`)
+- 구매 서비스 거래 조회 (OpenFeign)
 - 도메인 예외 → HTTP 응답 매핑
 - SpringDoc OpenAPI (JWT Bearer)
 - Actuator / Prometheus 메트릭 노출 준비
-- OpenFeign 의존성 준비 (실제 호출 코드 없음)
 
 ## 기술 스택
 
@@ -65,9 +66,16 @@ backend-payment/
 | `DB_USERNAME` | DB 사용자 (예: `payment_user`) |
 | `DB_PASSWORD` | DB 비밀번호 |
 | `GATEWAY_INTERNAL_TOKEN_SECRET` | Gateway 내부 토큰 검증용 Base64 비밀(32바이트 이상). Gateway와 동일 값. 값은 팀 내부 공유 |
+| `STRIPE_SECRET_KEY` | Stripe Secret Key (Sandbox) |
+| `STRIPE_CHECKOUT_SUCCESS_URL` | Checkout 성공 리다이렉트 (예: `http://localhost:3000/payments/success`) |
+| `STRIPE_CHECKOUT_CANCEL_URL` | Checkout 취소 리다이렉트 (예: `http://localhost:3000/payments/cancel`) |
+| `STRIPE_WEBHOOK_SECRET` | 웹훅 서명 검증(후속). 미설정이어도 결제 요청 기동 가능 |
 | `PAYMENT_TEST_DB_URL` | 영속성 테스트용 JDBC URL. 미설정 시 `jdbc:mysql://localhost:3306/payment_test?...` |
 
 `GATEWAY_INTERNAL_TOKEN_SECRET`이 없거나 Base64가 아니거나 32바이트 미만이면 애플리케이션이 기동되지 않는다.
+`STRIPE_SECRET_KEY` 및 Checkout URL이 없으면 Stripe Adapter 기동에 실패한다.
+
+Checkout Sessions 상세는 `docs/stripe-checkout-sessions.md`를 참고한다.
 
 ### 집(홈) 로컬 오버라이드
 

@@ -29,3 +29,9 @@ spring:
 eureka:
   client:
     enabled: false
+
+stripe:
+  secret-key: sk_test_dummy_context_only
+  success-url: http://localhost:3000/payments/success
+  cancel-url: http://localhost:3000/payments/cancel
+  # webhook-secret는 결제 요청 단계에서 optional

@@ -38,6 +38,9 @@ dependencies {
 	// Swagger
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.0.3'
 
+	// Stripe Checkout Sessions
+	implementation 'com.stripe:stripe-java:34.2.0'
+
 	// Gateway 내부 토큰 검증 (JJWT)
 	implementation 'io.jsonwebtoken:jjwt-api:0.12.6'
 	runtimeOnly 'io.jsonwebtoken:jjwt-impl:0.12.6'
@@ -84,7 +87,8 @@ tasks.named('bootRun') {
 	doFirst {
 		def envFile = file('.env')
 		if (envFile.exists()) {
-			envFile.eachLine { line ->
+			// .env 파일 바이트를 UTF-8로 해석한다 (JVM 전역 인코딩 강제와 무관).
+			envFile.eachLine('UTF-8') { line ->
 				def trimmed = line.trim()
 				if (!trimmed || trimmed.startsWith('#') || !trimmed.contains('=')) {
 					return

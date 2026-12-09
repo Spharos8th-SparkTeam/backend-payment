@@ -165,6 +165,7 @@ class GetPaymentDetailServiceTest {
 				CREATED_AT,
 				"idem-1",
 				status,
+				null,
 				"pi_1",
 				"ch_1",
 				approvedAt,

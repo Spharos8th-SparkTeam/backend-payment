@@ -67,6 +67,14 @@ class MoneyTest {
 		assertThat(first).hasSameHashCodeAs(second);
 	}
 
+	@Test
+	@DisplayName("USD 금액을 Stripe cent로 정확히 변환한다")
+	void convertsUsdToMinorUnits() {
+		assertThat(usd("10.00").toMinorUnits()).isEqualTo(1000L);
+		assertThat(usd("19.99").toMinorUnits()).isEqualTo(1999L);
+		assertThat(usd("100.00").toMinorUnits()).isEqualTo(10000L);
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = {"USD", "usd", "Usd"})
 	@DisplayName("PG 원본 금액과 통화가 같으면 대소문자·scale과 무관하게 일치한다")

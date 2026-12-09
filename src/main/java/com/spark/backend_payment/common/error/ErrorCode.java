@@ -23,12 +23,17 @@ public enum ErrorCode {
 
     // HTTP 404 Not Found (4400~4499)
     NOT_FOUND(404, 4400, "요청한 리소스를 찾을 수 없습니다."),
+    TRADE_NOT_FOUND(404, 4401, "거래를 찾을 수 없습니다."),
 
     // HTTP 405 Method Not Allowed (4500~4599)
     METHOD_NOT_ALLOWED(405, 4500, "지원하지 않는 HTTP 메서드입니다."),
 
     // HTTP 409 Conflict (4900~4999)
     INVALID_PAYMENT_STATE(409, 4900, "허용되지 않은 결제 상태 변경입니다."),
+    IDEMPOTENCY_KEY_CONFLICT(409, 4901, "동일한 멱등 키에 다른 요청 내용이 전달되었습니다."),
+    ACTIVE_PAYMENT_EXISTS(409, 4902, "이미 진행 중이거나 완료된 결제가 있습니다."),
+    TRADE_NOT_PAYABLE(409, 4903, "결제할 수 없는 거래 상태입니다."),
+    CHECKOUT_SESSION_UNAVAILABLE(409, 4904, "결제 세션을 사용할 수 없습니다."),
 
     // HTTP 413 Content Too Large (4130~4139)
     PAYLOAD_TOO_LARGE(413, 4130, "업로드 용량 제한을 초과했습니다."),
@@ -43,7 +48,8 @@ public enum ErrorCode {
     INTERNAL_SERVER_ERROR(500, 5000, "서버 내부 오류입니다."),
 
     // HTTP 502 Bad Gateway (5200~)
-    BAD_GATEWAY(502, 5200, "외부 서비스(PG)와 연결이 끊겼습니다.");
+    BAD_GATEWAY(502, 5200, "외부 서비스(PG)와 연결이 끊겼습니다."),
+    PURCHASE_SERVICE_UNAVAILABLE(502, 5201, "구매 서비스와 연결할 수 없습니다.");
 
     private final int httpStatus;
     private final int code;

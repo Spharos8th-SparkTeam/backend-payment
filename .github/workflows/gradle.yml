@@ -8,25 +8,25 @@
 name: Java CI with Gradle
 
 on:
-  push:
-    branches: ["main", "develop"]
-  # pull_request:
-  #   types: [closed]
+  # push:
   #   branches: ["main", "develop"]
+  pull_request:
+    types: [closed]
+    branches: ["main", "develop"]
 
 permissions:
   contents: read
 
 jobs:
   CI-CD:
-    if: github.event_name == 'push'
-    # if: github.event.pull_request.merged == true
+    # if: github.event_name == 'push'
+    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
-        # with:
-        #   ref: ${{ github.event.pull_request.merge_commit_sha }}
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
 
       - name: docker build & docker hub push
         run: |
@@ -50,6 +50,9 @@ jobs:
           DB_USERNAME: ${{ secrets.DB_USERNAME_DEV }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD_DEV }}
           GATEWAY_INTERNAL_TOKEN_SECRET: ${{ secrets.GATEWAY_INTERNAL_TOKEN_SECRET_DEV }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY_DEV }}
+          STRIPE_CHECKOUT_SUCCESS_URL: ${{ secrets.STRIPE_CHECKOUT_SUCCESS_URL_DEV }}
+          STRIPE_CHECKOUT_CANCEL_URL: ${{ secrets.STRIPE_CHECKOUT_CANCEL_URL_DEV }}
         run: |
           $ErrorActionPreference = "Continue"
           $PSNativeCommandUseErrorActionPreference = $false
@@ -61,7 +64,10 @@ jobs:
             "DB_URL",
             "DB_USERNAME",
             "DB_PASSWORD",
-            "GATEWAY_INTERNAL_TOKEN_SECRET"
+            "GATEWAY_INTERNAL_TOKEN_SECRET",
+            "STRIPE_SECRET_KEY",
+            "STRIPE_CHECKOUT_SUCCESS_URL",
+            "STRIPE_CHECKOUT_CANCEL_URL"
           )
 
           foreach ($name in $requiredEnv) {
@@ -107,6 +113,9 @@ jobs:
             -e DB_USERNAME `
             -e DB_PASSWORD `
             -e GATEWAY_INTERNAL_TOKEN_SECRET `
+            -e STRIPE_SECRET_KEY `
+            -e STRIPE_CHECKOUT_SUCCESS_URL `
+            -e STRIPE_CHECKOUT_CANCEL_URL `
             $image
 
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -142,13 +151,16 @@ jobs:
           DB_USERNAME: ${{ secrets.DB_USERNAME_PROD }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD_PROD }}
           GATEWAY_INTERNAL_TOKEN_SECRET: ${{ secrets.GATEWAY_INTERNAL_TOKEN_SECRET_PROD }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY_PROD }}
+          STRIPE_CHECKOUT_SUCCESS_URL: ${{ secrets.STRIPE_CHECKOUT_SUCCESS_URL_PROD }}
+          STRIPE_CHECKOUT_CANCEL_URL: ${{ secrets.STRIPE_CHECKOUT_CANCEL_URL_PROD }}
 
         with:
           host: ${{ secrets.HOST_EC2 }}
           username: ubuntu
           key: ${{ secrets.EC2_KEY }}
           port: 22
-          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET
+          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET,STRIPE_SECRET_KEY,STRIPE_CHECKOUT_SUCCESS_URL,STRIPE_CHECKOUT_CANCEL_URL
           script: |
             set -eu
 
@@ -159,7 +171,10 @@ jobs:
               DB_URL \
               DB_USERNAME \
               DB_PASSWORD \
-              GATEWAY_INTERNAL_TOKEN_SECRET
+              GATEWAY_INTERNAL_TOKEN_SECRET \
+              STRIPE_SECRET_KEY \
+              STRIPE_CHECKOUT_SUCCESS_URL \
+              STRIPE_CHECKOUT_CANCEL_URL
             do
               value="$(printenv "$name" || true)"
 
@@ -196,6 +211,9 @@ jobs:
               -e DB_USERNAME="$DB_USERNAME" \
               -e DB_PASSWORD="$DB_PASSWORD" \
               -e GATEWAY_INTERNAL_TOKEN_SECRET="$GATEWAY_INTERNAL_TOKEN_SECRET" \
+              -e STRIPE_SECRET_KEY="$STRIPE_SECRET_KEY" \
+              -e STRIPE_CHECKOUT_SUCCESS_URL="$STRIPE_CHECKOUT_SUCCESS_URL" \
+              -e STRIPE_CHECKOUT_CANCEL_URL="$STRIPE_CHECKOUT_CANCEL_URL" \
               "$IMAGE"
 
             test "$(sudo docker inspect -f '{{.State.Running}}' backend-payment)" = true

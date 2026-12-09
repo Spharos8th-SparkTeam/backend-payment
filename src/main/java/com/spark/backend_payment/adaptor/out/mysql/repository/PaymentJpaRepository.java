@@ -29,6 +29,7 @@ public interface PaymentJpaRepository extends JpaRepository<PaymentEntity, Long>
 			"""
 			update PaymentEntity p
 			set p.status = :status,
+				p.providerSessionId = :providerSessionId,
 				p.providerIntentId = :providerIntentId,
 				p.providerChargeId = :providerChargeId,
 				p.approvedAt = :approvedAt,
@@ -45,6 +46,7 @@ public interface PaymentJpaRepository extends JpaRepository<PaymentEntity, Long>
 			@Param("paymentUuid") String paymentUuid,
 			@Param("expectedStatus") PaymentStatus expectedStatus,
 			@Param("status") PaymentStatus status,
+			@Param("providerSessionId") String providerSessionId,
 			@Param("providerIntentId") String providerIntentId,
 			@Param("providerChargeId") String providerChargeId,
 			@Param("approvedAt") Instant approvedAt,
