@@ -51,10 +51,13 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     public ResponseEntity<ErrorResponseDTO> handleUnexpectedException(Exception ex) {
         ErrorCode errorCode = ErrorCode.INTERNAL_SERVER_ERROR;
 
-        log.error("예상하지 못한 서버 내부 오류. type={}, code={}, status={}",
-            ex.getClass().getSimpleName(),
-            errorCode.getCode(),
-            errorCode.getHttpStatus());
+        log.error(
+                "예상하지 못한 서버 내부 오류. type={}, code={}, status={}, message={}",
+                ex.getClass().getSimpleName(),
+                errorCode.getCode(),
+                errorCode.getHttpStatus(),
+                ex.getMessage(),
+                ex);
 
         return buildErrorResponse(errorCode);
     }
