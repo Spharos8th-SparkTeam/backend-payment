@@ -71,12 +71,6 @@ jobs:
 
           $image = "$env:DOCKER_USERNAME/backend-payment:$env:IMAGE_TAG"
 
-          $env:DOCKER_PASSWORD | docker login `
-            -u $env:DOCKER_USERNAME `
-            --password-stdin
-
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-
           docker pull $image
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
