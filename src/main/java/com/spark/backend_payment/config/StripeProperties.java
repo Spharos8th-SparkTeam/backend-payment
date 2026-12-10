@@ -11,13 +11,16 @@ public class StripeProperties {
 	private String webhookSecret;
 	private String successUrl;
 	private String cancelUrl;
+	private String environment;
 
 	@PostConstruct
 	public void validateRequiredProperties() {
 		requireText(secretKey, "STRIPE_SECRET_KEY");
+		requireText(webhookSecret, "STRIPE_WEBHOOK_SECRET");
+		requireWebhookSecretFormat(webhookSecret);
 		requireHttpUrl(successUrl, "STRIPE_CHECKOUT_SUCCESS_URL");
 		requireHttpUrl(cancelUrl, "STRIPE_CHECKOUT_CANCEL_URL");
-		// webhook-secret 는 웹훅 구현 전까지 optional
+		requireText(environment, "STRIPE_ENVIRONMENT");
 	}
 
 	public String getSecretKey() {
@@ -52,9 +55,24 @@ public class StripeProperties {
 		this.cancelUrl = cancelUrl;
 	}
 
+	public String getEnvironment() {
+		return environment;
+	}
+
+	public void setEnvironment(String environment) {
+		this.environment = environment;
+	}
+
 	static void requireText(String value, String name) {
 		if (value == null || value.isBlank()) {
 			throw new IllegalStateException(name + " 가 없습니다.");
+		}
+	}
+
+	static void requireWebhookSecretFormat(String value) {
+		String trimmed = value.trim();
+		if (!trimmed.startsWith("whsec_")) {
+			throw new IllegalStateException("STRIPE_WEBHOOK_SECRET 는 whsec_ 로 시작해야 합니다.");
 		}
 	}
 

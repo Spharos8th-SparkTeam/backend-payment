@@ -12,6 +12,7 @@ import com.spark.backend_payment.application.port.out.TradeQueryPort;
 import com.spark.backend_payment.application.port.out.TradeQueryPort.TradeSnapshot;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.ActivePaymentExistsException;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
@@ -56,6 +57,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	private final PaymentRepositoryPort paymentRepositoryPort;
 	private final TradeQueryPort tradeQueryPort;
 	private final StripeCheckoutPort stripeCheckoutPort;
+	private final StripeProperties stripeProperties;
 	private final TransactionTemplate transactionTemplate;
 	private final Sleeper sleeper;
 
@@ -64,11 +66,13 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			PaymentRepositoryPort paymentRepositoryPort,
 			TradeQueryPort tradeQueryPort,
 			StripeCheckoutPort stripeCheckoutPort,
+			StripeProperties stripeProperties,
 			TransactionTemplate transactionTemplate) {
 		this(
 				paymentRepositoryPort,
 				tradeQueryPort,
 				stripeCheckoutPort,
+				stripeProperties,
 				transactionTemplate,
 				Thread::sleep);
 	}
@@ -77,11 +81,13 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			PaymentRepositoryPort paymentRepositoryPort,
 			TradeQueryPort tradeQueryPort,
 			StripeCheckoutPort stripeCheckoutPort,
+			StripeProperties stripeProperties,
 			TransactionTemplate transactionTemplate,
 			Sleeper sleeper) {
 		this.paymentRepositoryPort = paymentRepositoryPort;
 		this.tradeQueryPort = tradeQueryPort;
 		this.stripeCheckoutPort = stripeCheckoutPort;
+		this.stripeProperties = stripeProperties;
 		this.transactionTemplate = transactionTemplate;
 		this.sleeper = sleeper;
 	}
@@ -237,7 +243,8 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 							payment.getTradeUuid(),
 							payment.getProductNameSnapshot(),
 							payment.getAmount(),
-							stripeIdempotencyKey(payment.getPaymentUuid())));
+							stripeIdempotencyKey(payment.getPaymentUuid()),
+							stripeProperties.getEnvironment()));
 		} catch (CheckoutSessionCreationInProgressException inProgress) {
 			return waitForPeerAttachedSession(payment.getPaymentUuid());
 		} catch (CheckoutSessionCreationRejectedException rejected) {

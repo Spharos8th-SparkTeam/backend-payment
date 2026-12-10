@@ -15,18 +15,19 @@ import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.PermissionException;
 import com.stripe.exception.RateLimitException;
 import com.stripe.exception.StripeException;
+import com.stripe.model.PaymentIntent;
 import com.stripe.model.checkout.Session;
 import com.stripe.param.checkout.SessionCreateParams;
+import java.math.BigDecimal;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+@Slf4j
 @Component
 public class StripeCheckoutAdapter implements StripeCheckoutPort {
-
-	private static final Logger log = LoggerFactory.getLogger(StripeCheckoutAdapter.class);
 
 	private final StripeClient stripeClient;
 	private final StripeProperties stripeProperties;
@@ -51,9 +52,11 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 					.setClientReferenceId(command.paymentUuid().toString())
 					.putMetadata("paymentUuid", command.paymentUuid().toString())
 					.putMetadata("tradeUuid", command.tradeUuid().toString())
+					.putMetadata("environment", command.environment())
 					.setPaymentIntentData(SessionCreateParams.PaymentIntentData.builder()
 							.putMetadata("paymentUuid", command.paymentUuid().toString())
 							.putMetadata("tradeUuid", command.tradeUuid().toString())
+							.putMetadata("environment", command.environment())
 							.build())
 					.setAdaptivePricing(SessionCreateParams.AdaptivePricing.builder()
 							.setEnabled(false)
@@ -146,6 +149,33 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 			} else {
 				log.warn(
 						"Stripe Checkout Session 조회 실패. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+			}
+			throw new BusinessException(errorCode);
+		}
+	}
+
+	@Override
+	public Optional<PaymentIntentSnapshot> retrievePaymentIntent(String paymentIntentId) {
+		try {
+			PaymentIntent intent = stripeClient.v1().paymentIntents().retrieve(paymentIntentId);
+			return Optional.of(toPaymentIntentSnapshot(intent));
+		} catch (StripeException exception) {
+			ErrorCode errorCode = classifyRetrieveFailure(exception);
+			if (errorCode == null) {
+				return Optional.empty();
+			}
+			if (errorCode == ErrorCode.INTERNAL_SERVER_ERROR) {
+				log.error(
+						"Stripe PaymentIntent 조회 인증/권한 실패. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+			} else {
+				log.warn(
+						"Stripe PaymentIntent 조회 실패. type={}, status={}, code={}",
 						exception.getClass().getSimpleName(),
 						exception.getStatusCode(),
 						exception.getCode());
@@ -298,5 +328,29 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 		}
 		return new CheckoutSessionResult(
 				session.getId(), session.getUrl(), session.getStatus(), paymentIntentId);
+	}
+
+	private static PaymentIntentSnapshot toPaymentIntentSnapshot(PaymentIntent intent) {
+		Map<String, String> metadata = intent.getMetadata();
+		String paymentUuid = metadata == null ? null : metadata.get("paymentUuid");
+		String tradeUuid = metadata == null ? null : metadata.get("tradeUuid");
+		String environment = metadata == null ? null : metadata.get("environment");
+		BigDecimal amount = null;
+		if (intent.getAmount() != null) {
+			amount = BigDecimal.valueOf(intent.getAmount(), 2);
+		}
+		String latestChargeId = intent.getLatestCharge();
+		if (latestChargeId != null && latestChargeId.isBlank()) {
+			latestChargeId = null;
+		}
+		return new PaymentIntentSnapshot(
+				intent.getId(),
+				intent.getStatus(),
+				latestChargeId,
+				amount,
+				intent.getCurrency(),
+				paymentUuid,
+				tradeUuid,
+				environment);
 	}
 }

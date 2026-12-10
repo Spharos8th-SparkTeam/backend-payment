@@ -202,6 +202,50 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("PROCESSING 결제에 PaymentIntent ID를 상태 전이 없이 연결한다")
+	void attachesProviderIntentIdWhileProcessing() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		payment.attachProviderIntentId(INTENT_ID);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(payment.getProviderIntentId()).isEqualTo(INTENT_ID);
+	}
+
+	@Test
+	@DisplayName("같은 PaymentIntent ID 재연결은 무시한다")
+	void ignoresDuplicateAttachProviderIntentId() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+		payment.attachProviderIntentId(INTENT_ID);
+
+		payment.attachProviderIntentId(INTENT_ID);
+
+		assertThat(payment.getProviderIntentId()).isEqualTo(INTENT_ID);
+	}
+
+	@Test
+	@DisplayName("이미 연결된 PaymentIntent ID를 다른 값으로 덮어쓰지 않는다")
+	void rejectsDifferentAttachProviderIntentId() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+		payment.attachProviderIntentId(INTENT_ID);
+
+		assertThatThrownBy(() -> payment.attachProviderIntentId("pi_other"))
+				.isInstanceOf(InvalidPaymentStateTransitionException.class);
+	}
+
+	@Test
+	@DisplayName("READY 상태에서는 PaymentIntent ID를 새로 연결할 수 없다")
+	void rejectsAttachProviderIntentIdFromReady() {
+		Payment payment = newPayment();
+
+		assertThatThrownBy(() -> payment.attachProviderIntentId(INTENT_ID))
+				.isInstanceOf(InvalidPaymentStateTransitionException.class);
+	}
+
+	@Test
 	@DisplayName("READY이고 Session/Intent가 없을 때만 Checkout Session 생성이 가능하다")
 	void canCreateCheckoutSessionOnlyWhenReadyWithoutIds() {
 		Payment ready = newPayment();

@@ -28,6 +28,39 @@ class StripePropertiesTest {
 	}
 
 	@Test
+	@DisplayName("Webhook Secret 누락은 기동 실패다")
+	void rejectsMissingWebhookSecret() {
+		StripeProperties properties = validProperties();
+		properties.setWebhookSecret(null);
+
+		assertThatThrownBy(properties::validateRequiredProperties)
+				.isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("STRIPE_WEBHOOK_SECRET");
+	}
+
+	@Test
+	@DisplayName("Webhook Secret 형식이 whsec_ 가 아니면 기동 실패다")
+	void rejectsInvalidWebhookSecretFormat() {
+		StripeProperties properties = validProperties();
+		properties.setWebhookSecret("sk_test_not_webhook");
+
+		assertThatThrownBy(properties::validateRequiredProperties)
+				.isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("STRIPE_WEBHOOK_SECRET");
+	}
+
+	@Test
+	@DisplayName("environment 누락은 기동 실패다")
+	void rejectsMissingEnvironment() {
+		StripeProperties properties = validProperties();
+		properties.setEnvironment(" ");
+
+		assertThatThrownBy(properties::validateRequiredProperties)
+				.isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("STRIPE_ENVIRONMENT");
+	}
+
+	@Test
 	@DisplayName("잘못된 Success URL 형식은 기동 실패다")
 	void rejectsInvalidSuccessUrl() {
 		StripeProperties properties = validProperties();
@@ -52,8 +85,10 @@ class StripePropertiesTest {
 	private static StripeProperties validProperties() {
 		StripeProperties properties = new StripeProperties();
 		properties.setSecretKey("sk_test_dummy_context_only");
+		properties.setWebhookSecret("whsec_test_dummy_context_only");
 		properties.setSuccessUrl("http://localhost:3000/payments/success");
 		properties.setCancelUrl("https://www.respark.shop/payments/cancel");
+		properties.setEnvironment("local");
 		return properties;
 	}
 }

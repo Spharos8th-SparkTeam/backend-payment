@@ -241,6 +241,26 @@ public class Payment {
 		return Optional.of(statusChange);
 	}
 
+	/**
+	 * Checkout Session으로 이미 PROCESSING인 결제에 PaymentIntent ID만 연결한다.
+	 * 상태 전이는 하지 않으며, 동일 ID 재연결은 무시하고 다른 ID 덮어쓰기는 거절한다.
+	 */
+	public void attachProviderIntentId(String providerIntentId) {
+		requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
+
+		if (providerIntentId.equals(this.providerIntentId)) {
+			return;
+		}
+		if (this.providerIntentId != null) {
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 의도가 연결된 결제입니다.");
+		}
+		if (status != PaymentStatus.PROCESSING) {
+			throw new InvalidPaymentStateTransitionException(
+					"PaymentIntent는 PROCESSING 상태에서만 새로 연결할 수 있습니다. status=" + status);
+		}
+		this.providerIntentId = providerIntentId;
+	}
+
 	public Optional<PaymentStatusChange> succeed(
 			String providerChargeId,
 			BigDecimal providerAmount,

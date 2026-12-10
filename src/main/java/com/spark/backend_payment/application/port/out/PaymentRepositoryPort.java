@@ -33,5 +33,9 @@ public interface PaymentRepositoryPort {
 
 	Optional<Payment> findByIdempotencyKey(String idempotencyKey);
 
+	Optional<Payment> findByProviderSessionId(String providerSessionId);
+
+	Optional<Payment> findByProviderSessionIdForUpdate(String providerSessionId);
+
 	List<Payment> findByTradeUuid(UUID tradeUuid);
 }
