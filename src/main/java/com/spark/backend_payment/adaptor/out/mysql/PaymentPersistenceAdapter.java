@@ -129,6 +129,22 @@ public class PaymentPersistenceAdapter implements PaymentRepositoryPort {
 
 	@Override
 	@Transactional(readOnly = true)
+	public Optional<Payment> findByProviderSessionId(String providerSessionId) {
+		return paymentJpaRepository
+				.findByProviderSessionId(providerSessionId)
+				.map(paymentEntityMapper::toDomain);
+	}
+
+	@Override
+	@Transactional
+	public Optional<Payment> findByProviderSessionIdForUpdate(String providerSessionId) {
+		return paymentJpaRepository
+				.findByProviderSessionIdForUpdate(providerSessionId)
+				.map(paymentEntityMapper::toDomain);
+	}
+
+	@Override
+	@Transactional(readOnly = true)
 	public List<Payment> findByTradeUuid(UUID tradeUuid) {
 		return paymentJpaRepository.findByTradeUuid(tradeUuid.toString()).stream()
 				.map(paymentEntityMapper::toDomain)

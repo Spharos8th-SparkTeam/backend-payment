@@ -13,7 +13,6 @@ import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 
-// 웹훅 처리 Port는 추후 구현. 이번 단계에서는 테이블 매핑만 둔다.
 @Getter
 @Entity
 @Table(name = "payment_webhook")

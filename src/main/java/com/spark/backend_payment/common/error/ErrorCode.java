@@ -13,6 +13,7 @@ public enum ErrorCode {
     MISSING_PATH_VARIABLE(400, 4004, "필수 경로 변수가 누락되었습니다."),
     PAYMENT_AMOUNT_MISMATCH(400, 4005, "PG 결제 금액이 요청 금액과 일치하지 않습니다."),
     INVALID_PAYMENT_REQUEST(400, 4006, "잘못된 결제 요청입니다."),
+    INVALID_STRIPE_WEBHOOK_SIGNATURE(400, 4007, "Stripe 웹훅 서명이 올바르지 않습니다."),
 
     // HTTP 401 Unauthorized (4100~4199)
     UNAUTHORIZED(401, 4100, "인증이 필요합니다."),
@@ -46,6 +47,7 @@ public enum ErrorCode {
 
     // HTTP 500 Internal Server Error (5000~)
     INTERNAL_SERVER_ERROR(500, 5000, "서버 내부 오류입니다."),
+    STRIPE_WEBHOOK_PROCESSING_FAILED(500, 5001, "Stripe 웹훅 처리에 실패했습니다."),
 
     // HTTP 502 Bad Gateway (5200~)
     BAD_GATEWAY(502, 5200, "외부 서비스(PG)와 연결이 끊겼습니다."),

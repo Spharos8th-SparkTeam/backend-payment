@@ -81,9 +81,12 @@ Response `data`:
 | `STRIPE_SECRET_KEY` | Stripe Secret (Sandbox/Live) |
 | `STRIPE_CHECKOUT_SUCCESS_URL` | 프론트 Success URL (http/https) |
 | `STRIPE_CHECKOUT_CANCEL_URL` | 프론트 Cancel URL (http/https) |
-| `STRIPE_WEBHOOK_SECRET` | 후속 웹훅. **미설정이어도 결제 요청 기동 가능** |
+| `STRIPE_WEBHOOK_SECRET` | Webhook Signing Secret (`whsec_…`). **필수** |
+| `STRIPE_ENVIRONMENT` | Checkout metadata `environment` (`local`/`dev`/`prod`). **필수** |
 
-기동 시 Secret Key·Success URL·Cancel URL을 검증한다. 공백·비 http(s) URL이면 애플리케이션이 기동하지 않는다.
+기동 시 Secret Key·Webhook Secret·Environment·Success/Cancel URL을 검증한다. 공백·비 http(s) URL이면 애플리케이션이 기동하지 않는다.
+
+웹훅 상세는 `docs/stripe-webhook.md`를 참고한다.
 
 ### Config Server
 
@@ -141,7 +144,6 @@ Response `data`:
 ## 후속 작업
 
 - 거래 취소 시 Stripe Session 강제 expire 연동
-- 웹훅: `checkout.session.completed` / `expired`, `payment_intent.succeeded` / `payment_failed`
 - 취소·환불
 - Outbox / 구매 서비스 결과 전달
 - 약관 회원 API 재검증

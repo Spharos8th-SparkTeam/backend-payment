@@ -22,6 +22,13 @@ public interface PaymentJpaRepository extends JpaRepository<PaymentEntity, Long>
 
 	Optional<PaymentEntity> findByIdempotencyKey(String idempotencyKey);
 
+	Optional<PaymentEntity> findByProviderSessionId(String providerSessionId);
+
+	@Lock(LockModeType.PESSIMISTIC_WRITE)
+	@Query("select p from PaymentEntity p where p.providerSessionId = :providerSessionId")
+	Optional<PaymentEntity> findByProviderSessionIdForUpdate(
+			@Param("providerSessionId") String providerSessionId);
+
 	List<PaymentEntity> findByTradeUuid(String tradeUuid);
 
 	@Modifying(clearAutomatically = true, flushAutomatically = true)

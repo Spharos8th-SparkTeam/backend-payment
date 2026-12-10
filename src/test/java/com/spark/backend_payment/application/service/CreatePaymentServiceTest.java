@@ -21,6 +21,7 @@ import com.spark.backend_payment.application.port.out.TradeQueryPort;
 import com.spark.backend_payment.application.port.out.TradeQueryPort.TradeSnapshot;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.ActivePaymentExistsException;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
@@ -85,6 +86,7 @@ class CreatePaymentServiceTest {
 				paymentRepositoryPort,
 				tradeQueryPort,
 				stripeCheckoutPort,
+				testStripeProperties(),
 				transactionTemplate,
 				millis -> {
 					/* 단위 테스트에서 실제 대기를 생략한다 */
@@ -97,6 +99,12 @@ class CreatePaymentServiceTest {
 				})
 				.when(transactionTemplate)
 				.executeWithoutResult(any());
+	}
+
+	private static StripeProperties testStripeProperties() {
+		StripeProperties stripeProperties = new StripeProperties();
+		stripeProperties.setEnvironment("local");
+		return stripeProperties;
 	}
 
 	@Test
@@ -136,6 +144,7 @@ class CreatePaymentServiceTest {
 		assertThat(captor.getValue().amount().toMinorUnits()).isEqualTo(12500L);
 		assertThat(captor.getValue().stripeIdempotencyKey())
 				.startsWith("checkout-session:");
+		assertThat(captor.getValue().environment()).isEqualTo("local");
 	}
 
 	@Test
@@ -864,6 +873,7 @@ class CreatePaymentServiceTest {
 				paymentRepositoryPort,
 				tradeQueryPort,
 				stripeCheckoutPort,
+				testStripeProperties(),
 				transactionTemplate,
 				millis -> {
 					secondEnteredWait.countDown();

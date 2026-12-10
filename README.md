@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회·Stripe Checkout Sessions 결제 요청까지 구현된 상태다. 웹훅 승인/실패, 취소/환불, Outbox 이벤트 전달은 후속이다.
+현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료 처리까지 구현된 상태다. 구매 서비스 결과 전달, 취소/환불, Outbox는 후속이다.
 
 ## 주요 기능
 
@@ -13,6 +13,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - 결제·환불 Outbound Port / MySQL Adapter (상태 CAS, 멱등 키 충돌 변환)
 - 결제 요청 API (`POST /api/v1/payments`, Checkout Session → `checkoutUrl`)
 - 결제 상세 조회 API (`GET /api/v1/payments/{paymentUuid}`)
+- Stripe 웹훅 API (`POST /api/v1/payments/webhooks/stripe`, Gateway 사용자 인증 예외 경로)
 - 구매 서비스 거래 조회 (OpenFeign)
 - 도메인 예외 → HTTP 응답 매핑
 - SpringDoc OpenAPI (JWT Bearer)
@@ -31,7 +32,8 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
 - Config Server에서 `backend-payment` / `backend-payment-{profile}` 설정을 조회한다.
 - Eureka에 `backend-payment` 이름으로 등록한다.
-- Gateway 명시 라우트는 별도 작업이다. Discovery Locator로 `/backend-payment/**` 접근을 확인할 수 있다.
+- Gateway 라우트 `Path=/api/v1/payments/**`로 결제 API를 전달한다.
+- Stripe 웹훅은 Gateway에서 `POST /api/v1/payments/webhooks/stripe`만 인증 예외로 둔다. **Gateway 예외 설정 배포는 Webhook 수신의 필수 선행 조건**이며, 로컬 코드 반영·원격 머지·환경 배포를 구분해서 확인한다. 상세는 `docs/stripe-webhook.md`.
 
 ## 디렉터리 구조
 
@@ -68,16 +70,18 @@ backend-payment/
 | `DB_USERNAME` | DB 사용자 (예: `payment_user`) |
 | `DB_PASSWORD` | DB 비밀번호 |
 | `GATEWAY_INTERNAL_TOKEN_SECRET` | Gateway 내부 토큰 검증용 Base64 비밀(32바이트 이상). Gateway와 동일 값. 값은 팀 내부 공유 |
-| `STRIPE_SECRET_KEY` | Stripe Secret Key (Sandbox) |
+| `STRIPE_SECRET_KEY` | Stripe Secret Key (Sandbox/Live) |
+| `STRIPE_WEBHOOK_SECRET` | Webhook Signing Secret (`whsec_…`). **필수** |
+| `STRIPE_ENVIRONMENT` | 환경 식별자 (`local` / `dev` / `prod`). Checkout metadata에 포함 |
 | `STRIPE_CHECKOUT_SUCCESS_URL` | Checkout 성공 리다이렉트 (예: `http://localhost:3000/payments/success`) |
 | `STRIPE_CHECKOUT_CANCEL_URL` | Checkout 취소 리다이렉트 (예: `http://localhost:3000/payments/cancel`) |
-| `STRIPE_WEBHOOK_SECRET` | 웹훅 서명 검증(후속). 미설정이어도 결제 요청 기동 가능 |
 | `PAYMENT_TEST_DB_URL` | 영속성 테스트용 JDBC URL. 미설정 시 `jdbc:mysql://localhost:3306/payment_test?...` |
 
 `GATEWAY_INTERNAL_TOKEN_SECRET`이 없거나 Base64가 아니거나 32바이트 미만이면 애플리케이션이 기동되지 않는다.
-`STRIPE_SECRET_KEY` 및 Checkout URL이 없으면 Stripe Adapter 기동에 실패한다.
+`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_ENVIRONMENT`, Checkout URL이 없으면 기동에 실패한다.
 
-Checkout Sessions 상세는 `docs/stripe-checkout-sessions.md`를 참고한다.
+Checkout Sessions: `docs/stripe-checkout-sessions.md`  
+Webhook: `docs/stripe-webhook.md`
 
 ### 집(홈) 로컬 오버라이드
 
@@ -221,6 +225,19 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 ./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
 ./gradlew test --tests com.spark.backend_payment.common.error.ErrorCodeTest
 ```
+
+## Stripe 웹훅 테스트
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.HandleStripeWebhookServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.pg.StripeWebhookVerificationAdaptorTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.StripeWebhookControllerTest
+./gradlew test --tests com.spark.backend_payment.domain.model.PaymentTest
+./gradlew test --tests com.spark.backend_payment.config.StripePropertiesTest
+./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
+```
+
+로컬 E2E·Gateway 인증 예외·Dashboard Endpoint·Secret·재수신 정책은 `docs/stripe-webhook.md`를 참고한다.
 
 ## 검증
 
