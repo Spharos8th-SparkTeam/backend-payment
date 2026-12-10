@@ -7,6 +7,9 @@ on:
   # pull_request:
   #   types: [closed]
   #   branches: ["main", "develop"]
+    paths-ignore:
+        - '**/*.md'
+        - 'docs/**'
 
 permissions:
   contents: read
