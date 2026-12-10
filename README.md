@@ -38,7 +38,9 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 ```
 backend-payment/
 ├── docs/database/
-│   └── payment-current.sql          # 공식 스키마 (payment / payment_test 공통)
+│   ├── payment-current.sql                 # 최신 전체 스키마 (신규 DB)
+│   ├── payment-alter-checkout-session.sql  # 기존 DB Checkout Session 마이그레이션
+│   └── payment-server-bootstrap.sql        # DB·계정 부트스트랩(선택)
 ├── src/main/java/com/spark/backend_payment/
 │   ├── BackendPaymentApplication.java
 │   ├── adaptor/                     # in(web auth/controller/response), out(mysql)
@@ -86,7 +88,7 @@ Checkout Sessions 상세는 `docs/stripe-checkout-sessions.md`를 참고한다.
 1. Config Server, Eureka, MySQL을 준비한다.
 2. `.env.example`을 `.env`로 복사하고 값을 채운다.
 3. 집 환경이면 `payment-home.local.yml`을 준비한다.
-4. MySQL에 `payment` 스키마·계정·공식 SQL을 적용한다 (아래 절).
+4. MySQL에 `payment` 스키마·계정을 준비하고, 신규면 `payment-current.sql` / 기존이면 `payment-alter-checkout-session.sql`을 적용한다 (아래 절).
 5. 실행:
 
 ```
@@ -103,7 +105,15 @@ gradlew.bat bootRun
 
 ## MySQL 준비
 
-사용자가 직접 실행한다. 공식 스키마는 `docs/database/payment-current.sql`이다. 파일에 `CREATE DATABASE` / `USE`가 없으므로, 접속한 DB(`payment` 또는 `payment_test`)에 테이블이 생성된다.
+사용자가 직접 실행한다. AI·배포 스크립트가 SQL을 자동 실행하지 않는다.
+
+| 파일 | 용도 |
+|---|---|
+| `docs/database/payment-current.sql` | 최신 전체 스키마. 신규 DB에 사용 |
+| `docs/database/payment-alter-checkout-session.sql` | 기존 DB에 Stripe Checkout Session 컬럼·제약을 추가 |
+| `docs/database/payment-server-bootstrap.sql` | DB·계정 생성 보조(선택) |
+
+SQL 파일에 `CREATE DATABASE` / `USE`가 없으므로, 접속한 DB(`payment` 또는 `payment_test`)에 객체가 생성·변경된다.
 
 ### 1. 데이터베이스·계정
 
@@ -122,14 +132,62 @@ GRANT ALL PRIVILEGES ON payment_test.* TO 'payment_user'@'localhost';
 FLUSH PRIVILEGES;
 ```
 
-### 2. 스키마 SQL 적용
+### 2. 신규 DB — 전체 스키마
+
+테이블이 없는 신규 DB에는 `payment-current.sql`만 적용한다. 이 파일에 Checkout Session 관련 정의가 이미 포함되어 있다.
 
 ```bash
+# backend-payment 모듈 루트에서 실행
 mysql -u payment_user -p payment < docs/database/payment-current.sql
 mysql -u payment_user -p payment_test < docs/database/payment-current.sql
 ```
 
-JPA는 `ddl-auto: validate`만 사용한다. 스키마는 위 SQL로 수동 적용한다.
+신규 DB에 `payment-alter-checkout-session.sql`을 추가로 실행할 필요는 없다.
+
+### 3. 기존 DB — Checkout Session 마이그레이션
+
+이미 `payment` 테이블이 있는 Local / Dev / Prod DB에는 alter 스크립트를 적용한다.
+
+경로: `docs/database/payment-alter-checkout-session.sql`
+
+목적: Stripe Hosted Checkout Sessions 도입에 맞춰
+
+- Checkout Session 식별자 저장
+- 거래당 활성 결제 1건을 UNIQUE로 강제
+
+주요 변경:
+
+| 항목 | 내용 |
+|---|---|
+| 컬럼 `provider_session_id` | `VARCHAR(255) NULL`, `provider_name` 뒤 |
+| UNIQUE `uk_payment_provider_session` | `(provider_name, provider_session_id)` |
+| 컬럼 `active_trade_uuid` | `CHAR(36)` GENERATED STORED. `READY` / `PROCESSING` / `SUCCEEDED` / `REFUNDED`일 때만 `trade_uuid`, 그 외 `NULL` |
+| UNIQUE `uk_payment_active_trade` | `(active_trade_uuid)` — 동일 거래의 활성 결제 중복 방지 |
+
+실행 예시:
+
+```bash
+# backend-payment 모듈 루트에서 실행
+mysql -u payment_user -p payment < docs/database/payment-alter-checkout-session.sql
+```
+
+Dev / Prod도 동일 파일을 해당 환경 DB에 적용한다. 계정·호스트·스키마명만 환경에 맞게 바꾼다.
+
+```bash
+# 예: 원격 Dev (호스트·계정은 환경에 맞게 변경)
+mysql -h <dev-host> -u <user> -p payment < docs/database/payment-alter-checkout-session.sql
+```
+
+중복 실행: **안전하지 않다.** `ADD COLUMN` / `ADD CONSTRAINT`라 이미 적용된 DB에서 다시 실행하면 오류가 난다. 적용 전에 컬럼·제약 존재 여부를 확인하고, `active_trade_uuid`가 이미 있으면 해당 구간은 건너뛴다(스크립트 주석과 동일).
+
+### 4. JPA ddl-auto와 배포 순서
+
+| 환경 | Config | 스키마 적용 |
+|---|---|---|
+| Local | `ddl-auto: update` 가능 | 그래도 공식 SQL 또는 alter를 수동 적용하는 것을 권장 |
+| Dev / Prod | `ddl-auto: validate` | **애플리케이션 배포 전에** 스키마를 맞춰야 한다 |
+
+Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout Session 관련 코드가 포함된 빌드를 배포하기 **전에** 기존 DB에 `payment-alter-checkout-session.sql`을 적용한다. 신규 DB는 배포 전에 `payment-current.sql`을 적용한다.
 
 ## 결제 상세 조회
 
