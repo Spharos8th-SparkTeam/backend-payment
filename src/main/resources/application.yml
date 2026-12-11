@@ -8,8 +8,3 @@ spring:
       - optional:file:.env[.properties]
       - optional:file:./payment-home.local.yml
       - optional:configserver:${CONFIG_SERVER_URL:http://localhost:8888}
-
-# 구매 상태 검증 전까지 prod 배포는 PAYMENT_REFUND_ENABLED=false 로 환불 API를 막는다.
-payment:
-  refund:
-    enabled: ${PAYMENT_REFUND_ENABLED:true}

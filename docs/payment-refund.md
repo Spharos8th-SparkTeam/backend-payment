@@ -65,13 +65,6 @@ Issue: [#21](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/21)
 - 종료 상태(SUCCEEDED/FAILED)에 역순 이벤트가 와도 상태를 되돌리지 않음
 - API 응답과 Webhook 동시성은 환불/결제 ForUpdate + CAS로 제어
 
-## 운영 접근 제한
-
-- `payment.refund.enabled` / `PAYMENT_REFUND_ENABLED` 로 환불 API를 제어한다
-- Gateway 경유·서비스 직접 호출 모두 애플리케이션에서 차단한다 (`FORBIDDEN`)
-- local/dev 기본값 `true`, prod 배포 워크플로는 `PAYMENT_REFUND_ENABLED=false`
-- 기존 결제 생성·조회·취소·Webhook에는 영향 없음
-
 ## 제외
 
 - 구매 서비스 연동 및 구매 상태 검증
@@ -80,4 +73,4 @@ Issue: [#21](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/21)
 - Outbox
 - 배치 기반 정합성 복구
 
-구매 상태 검증이 완료되기 전까지 운영 환경에 환불 기능을 공개하지 않는다.
+구매 서비스 거래 상태 검증 및 환불 결과 연동은 운영 공개 전 필수 후속 작업이다.

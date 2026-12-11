@@ -9,7 +9,6 @@ import com.spark.backend_payment.application.port.out.StripeRefundPort.CreateRef
 import com.spark.backend_payment.application.port.out.StripeRefundPort.RefundResult;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
-import com.spark.backend_payment.config.PaymentProperties;
 import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
@@ -56,7 +55,6 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 	private final PaymentRefundRepositoryPort paymentRefundRepositoryPort;
 	private final StripeRefundPort stripeRefundPort;
 	private final StripeProperties stripeProperties;
-	private final PaymentProperties paymentProperties;
 	private final TransactionTemplate transactionTemplate;
 	private final Clock clock;
 
@@ -66,14 +64,12 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			PaymentRefundRepositoryPort paymentRefundRepositoryPort,
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
-			PaymentProperties paymentProperties,
 			TransactionTemplate transactionTemplate) {
 		this(
 				paymentRepositoryPort,
 				paymentRefundRepositoryPort,
 				stripeRefundPort,
 				stripeProperties,
-				paymentProperties,
 				transactionTemplate,
 				Clock.systemUTC());
 	}
@@ -83,14 +79,12 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			PaymentRefundRepositoryPort paymentRefundRepositoryPort,
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
-			PaymentProperties paymentProperties,
 			TransactionTemplate transactionTemplate,
 			Clock clock) {
 		this.paymentRepositoryPort = paymentRepositoryPort;
 		this.paymentRefundRepositoryPort = paymentRefundRepositoryPort;
 		this.stripeRefundPort = stripeRefundPort;
 		this.stripeProperties = stripeProperties;
-		this.paymentProperties = paymentProperties;
 		this.transactionTemplate = transactionTemplate;
 		this.clock = clock;
 	}
@@ -100,9 +94,6 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			UUID paymentUuid, UUID buyerUuid, String reason, String idempotencyKey) {
 		Objects.requireNonNull(paymentUuid, "paymentUuid");
 		Objects.requireNonNull(buyerUuid, "buyerUuid");
-		if (!paymentProperties.getRefund().isEnabled()) {
-			throw new BusinessException(ErrorCode.FORBIDDEN);
-		}
 		if (reason == null || reason.isBlank()) {
 			throw new BusinessException(ErrorCode.INVALID_INPUT_VALUE);
 		}

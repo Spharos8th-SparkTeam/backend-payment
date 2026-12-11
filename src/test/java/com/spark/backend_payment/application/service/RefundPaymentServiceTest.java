@@ -15,7 +15,6 @@ import com.spark.backend_payment.application.port.out.StripeRefundPort.CreateRef
 import com.spark.backend_payment.application.port.out.StripeRefundPort.RefundResult;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
-import com.spark.backend_payment.config.PaymentProperties;
 import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
@@ -79,20 +78,16 @@ class RefundPaymentServiceTest {
 	@Mock
 	private TransactionTemplate transactionTemplate;
 
-	private PaymentProperties paymentProperties;
 	private RefundPaymentService service;
 
 	@BeforeEach
 	void setUp() {
 		Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-		paymentProperties = new PaymentProperties();
-		paymentProperties.getRefund().setEnabled(true);
 		service = new RefundPaymentService(
 				paymentRepositoryPort,
 				paymentRefundRepositoryPort,
 				stripeRefundPort,
 				stripeProperties,
-				paymentProperties,
 				transactionTemplate,
 				clock);
 		org.mockito.Mockito.lenient()
@@ -350,19 +345,6 @@ class RefundPaymentServiceTest {
 						() -> service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
 		verify(stripeRefundPort, never()).createRefund(any());
-	}
-
-	@Test
-	@DisplayName("환불 API 비활성화 시 FORBIDDEN을 반환한다")
-	void rejectsWhenRefundDisabled() {
-		paymentProperties.getRefund().setEnabled(false);
-
-		assertThatThrownBy(
-						() -> service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY))
-				.isInstanceOf(BusinessException.class)
-				.extracting(ex -> ((BusinessException) ex).getErrorCode())
-				.isEqualTo(ErrorCode.FORBIDDEN);
-		verify(paymentRepositoryPort, never()).findByPaymentUuid(any());
 	}
 
 	@Test
