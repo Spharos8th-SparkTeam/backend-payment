@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불까지 구현된 상태다. 구매 서비스 거래 상태 검증 및 환불 결과 연동, Outbox는 후속이다. 구매 상태 검증·환불 결과 연동은 운영 공개 전 필수 후속 작업이다.
+현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불까지 구현된 상태다. 구매 서비스 거래 상태·환불 가능 여부 검증 및 환불 결과 연동, Outbox는 후속이다. 해당 연동이 완료되기 전까지 운영 배포 및 실제 사용자 대상 환불 기능 제공은 보류한다.
 
 ## 주요 기능
 
@@ -218,7 +218,7 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - Session `expired` → Expire 생략 후 DB 취소. `complete` → 취소 거부(409)
 - Session 미연결 READY → 생성과 동일 Stripe 멱등 키로 복구. 진행 중/복구 거절(인증·권한·검증)/불확실/멱등 키 24h 경과 시 409(DB 유지). 복구 Session expire 후 Session ID와 함께 `CANCELED`
 - Stripe 조회/Expire/복구 결과가 불확실하면 DB를 `CANCELED`로 바꾸지 않음 (502 `BAD_GATEWAY` 등)
-- 취소 완료 후 동일 거래는 신규 결제 요청 가능 (`FAILED`/`CANCELED`만 슬롯 해제)
+- 취소 완료 후 동일 거래는 신규 결제 요청 가능 (`FAILED`/`CANCELED`만 슬롯 해제). `REFUNDED`는 슬롯 유지
 - 상세 정책: `docs/payment-cancel.md`
 
 ## 결제 환불
@@ -227,6 +227,9 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - Header: `X-Member-UUID`, `Idempotency-Key` (필수)
 - Body: `{ "reason": "..." }` (필수). 금액은 Body에 없고 서버가 결제 전액으로 결정
 - 권한: 결제 구매자 본인만. 불일치 시 HTTP 403 (`PAYMENT_ACCESS_DENIED`)
+- 결제 상태: `SUCCEEDED`만 신규 환불 허용. **구매 서비스의 거래 상태·환불 가능 여부 검증은 미구현**
+- 환경변수 기반 환불 API 활성/비활성 차단은 사용하지 않는다. 코드에도 해당 차단 기능이 없다
+- 구매 연동 전 한계: 배송 중·구매확정 거래도 결제 상태만 맞으면 환불 요청이 가능하다. 연동 완료 전까지 운영 배포·실사용자 제공은 보류한다
 - 성공: HTTP 200, `ApiResponse` + `{ paymentUuid, refundUuid, paymentStatus, refundStatus, amount, currencyCode, completedAt }`
 - Stripe `pending`/`requires_action` → `refundStatus=PROCESSING`, Payment는 `SUCCEEDED` 유지
 - Stripe `succeeded` 확정 시에만 Payment `REFUNDED` (환불·결제·상태 이력 동일 TX)
@@ -235,6 +238,7 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - 멱등: 동일 키 재요청은 기존 결과 반환. 다른 내용이면 409 (`IDEMPOTENCY_KEY_CONFLICT`)
 - 활성 환불(READY/PROCESSING/SUCCEEDED)이 있으면 다른 키 신규 거절. `FAILED` 확정 후만 재시도
 - READY 재생성은 환불 생성 시각 기준 Stripe 멱등 키 24시간 이내만. 경과 시 재요청하지 않음
+- `REFUNDED`는 `active_trade_uuid`를 유지한다. 동일 `tradeUuid` 신규 결제는 409 (`ACTIVE_PAYMENT_EXISTS`). 재구매는 신규 거래 생성 방향(구매 서비스 연동 시 확정)
 - Webhook: `refund.created` / `refund.updated` / `refund.failed` (`charge.refunded` 제외)
 - 성공 이후 Stripe 실제 실패(재조회 확정) 시 환불 FAILED·결제 SUCCEEDED 복구. 분쟁 실패는 신규 환불 제한
 - 상세 정책: `docs/payment-refund.md`
