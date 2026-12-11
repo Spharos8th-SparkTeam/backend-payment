@@ -1,0 +1,463 @@
+package com.spark.backend_payment.application.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.spark.backend_payment.application.port.in.CancelPaymentResult;
+import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
+import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
+import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CheckoutSessionResult;
+import com.spark.backend_payment.common.error.BusinessException;
+import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
+import com.spark.backend_payment.domain.model.CurrencyCode;
+import com.spark.backend_payment.domain.model.Money;
+import com.spark.backend_payment.domain.model.Payment;
+import com.spark.backend_payment.domain.model.PaymentChangeSource;
+import com.spark.backend_payment.domain.model.PaymentMethod;
+import com.spark.backend_payment.domain.model.PaymentProvider;
+import com.spark.backend_payment.domain.model.PaymentStatus;
+import com.spark.backend_payment.domain.model.PaymentStatusChange;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@ExtendWith(MockitoExtension.class)
+class CancelPaymentServiceTest {
+
+	private static final UUID PAYMENT_UUID = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+	private static final UUID TRADE = UUID.fromString("22222222-2222-2222-2222-222222222222");
+	private static final UUID BUYER = UUID.fromString("11111111-1111-1111-1111-111111111111");
+	private static final UUID OTHER_BUYER = UUID.fromString("99999999-9999-9999-9999-999999999999");
+	private static final UUID PRODUCT = UUID.fromString("33333333-3333-3333-3333-333333333333");
+	private static final String SESSION_ID = "cs_test_1";
+	private static final Instant CANCELED_AT = Instant.parse("2026-01-01T01:00:00Z");
+
+	@Mock
+	private PaymentRepositoryPort paymentRepositoryPort;
+
+	@Mock
+	private StripeCheckoutPort stripeCheckoutPort;
+
+	@Mock
+	private TransactionTemplate transactionTemplate;
+
+	private CancelPaymentService service;
+
+	@BeforeEach
+	void setUp() {
+		service = new CancelPaymentService(paymentRepositoryPort, stripeCheckoutPort, transactionTemplate);
+		lenient()
+				.doAnswer(invocation -> {
+					Consumer<TransactionStatus> callback = invocation.getArgument(0);
+					callback.accept(null);
+					return null;
+				})
+				.when(transactionTemplate)
+				.executeWithoutResult(any());
+	}
+
+	@Test
+	@DisplayName("READY + Session 미연결은 CHECKOUT_SESSION_UNAVAILABLE로 거절한다")
+	void rejectsReadyWithoutSession() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("PROCESSING + open Session Expire 후 USER 출처로 CANCELED한다")
+	void cancelsProcessingOpenSession() {
+		Payment processing = processingWithSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processing), Optional.of(canceledCopy(processing)));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(openSession()));
+		when(stripeCheckoutPort.expireCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.paymentUuid()).isEqualTo(PAYMENT_UUID);
+		assertThat(result.status()).isEqualTo("CANCELED");
+		assertThat(result.canceledAt()).isNotNull();
+
+		ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
+		ArgumentCaptor<PaymentStatusChange> changeCaptor = ArgumentCaptor.forClass(PaymentStatusChange.class);
+		verify(paymentRepositoryPort).update(paymentCaptor.capture(), changeCaptor.capture());
+		assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.CANCELED);
+		assertThat(changeCaptor.getValue().previousStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(changeCaptor.getValue().currentStatus()).isEqualTo(PaymentStatus.CANCELED);
+		assertThat(changeCaptor.getValue().changeSource()).isEqualTo(PaymentChangeSource.USER);
+		assertThat(changeCaptor.getValue().reason()).isEqualTo(CancelPaymentService.USER_CANCEL_REASON);
+	}
+
+	@Test
+	@DisplayName("이미 expired Session이면 Expire 없이 DB만 CANCELED한다")
+	void cancelsWhenSessionAlreadyExpired() {
+		Payment processing = processingWithSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processing), Optional.of(canceledCopy(processing)));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Expire 실패 후 재조회가 expired면 취소한다")
+	void cancelsAfterExpireRejectedButSessionExpired() {
+		Payment processing = processingWithSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processing), Optional.of(canceledCopy(processing)));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(openSession()), Optional.of(expiredSession()));
+		when(stripeCheckoutPort.expireCheckoutSession(SESSION_ID)).thenReturn(Optional.empty());
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		verify(paymentRepositoryPort).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("complete Session은 INVALID_PAYMENT_STATE로 거절하고 DB를 바꾸지 않는다")
+	void rejectsCompleteSession() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(completeSession()));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Expire 실패 후 재조회가 complete면 거절한다")
+	void rejectsWhenExpireFailsAndSessionCompleted() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(openSession()), Optional.of(completeSession()));
+		when(stripeCheckoutPort.expireCheckoutSession(SESSION_ID)).thenReturn(Optional.empty());
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Expire 결과가 불확실하면 BAD_GATEWAY이고 DB를 바꾸지 않는다")
+	void rejectsUncertainExpireWithoutDbChange() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(openSession()), Optional.of(openSession()));
+		when(stripeCheckoutPort.expireCheckoutSession(SESSION_ID)).thenReturn(Optional.empty());
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Stripe 조회 실패(불확실) 시 DB를 CANCELED로 바꾸지 않는다")
+	void rejectsRetrieveFailureWithoutDbChange() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenThrow(new BusinessException(ErrorCode.BAD_GATEWAY));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("이미 CANCELED면 멱등 성공하고 기존 canceledAt을 유지한다")
+	void idempotentCancelKeepsCanceledAt() {
+		Payment canceled = canceledPayment();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.of(canceled));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		assertThat(result.canceledAt()).isEqualTo(CANCELED_AT);
+		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("존재하지 않는 결제는 NOT_FOUND다")
+	void missingPaymentReturnsNotFound() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.empty());
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.NOT_FOUND);
+	}
+
+	@Test
+	@DisplayName("다른 회원 결제는 접근을 거부한다")
+	void rejectsOtherBuyer() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, OTHER_BUYER))
+				.isInstanceOf(com.spark.backend_payment.domain.exception.PaymentAccessDeniedException.class);
+
+		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = PaymentStatus.class, names = {"SUCCEEDED", "FAILED", "REFUNDED"})
+	@DisplayName("SUCCEEDED/FAILED/REFUNDED는 취소를 거절한다")
+	void rejectsTerminalNonCanceledStatuses(PaymentStatus status) {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(paymentIn(status)));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("CAS 충돌 후 이미 CANCELED면 이력 없이 멱등 성공한다")
+	void concurrentCancelWithWebhookIsIdempotent() {
+		Payment processing = processingWithSession();
+		Payment canceledByWebhook = canceledCopy(processing);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processing), Optional.of(canceledByWebhook));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+		doThrow(new ConcurrentPaymentUpdateException("cas"))
+				.when(paymentRepositoryPort)
+				.update(any(), any());
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		assertThat(result.canceledAt()).isEqualTo(canceledByWebhook.getCanceledAt());
+	}
+
+	@Test
+	@DisplayName("CAS 충돌 후 SUCCEEDED면 INVALID_PAYMENT_STATE다")
+	void concurrentCancelAfterApprovalIsRejected() {
+		Payment processing = processingWithSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processing), Optional.of(succeededPayment()));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+		doThrow(new ConcurrentPaymentUpdateException("cas"))
+				.when(paymentRepositoryPort)
+				.update(any(), any());
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+	}
+
+	@Test
+	@DisplayName("TX 진입 시 이미 CANCELED면 update를 호출하지 않는다")
+	void skipsUpdateWhenAlreadyCanceledInTransaction() {
+		Payment processing = processingWithSession();
+		Payment canceled = canceledCopy(processing);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(processing), Optional.of(canceled));
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(canceled));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("취소 후 동일 거래는 신규 결제 시도를 막지 않는다")
+	void canceledPaymentDoesNotBlockNewAttempt() {
+		Payment canceled = canceledPayment();
+		assertThat(canceled.blocksNewAttempt()).isFalse();
+	}
+
+	private static CheckoutSessionResult openSession() {
+		return new CheckoutSessionResult(SESSION_ID, "https://checkout.stripe.com/c/pay/cs_test_1", "open", null);
+	}
+
+	private static CheckoutSessionResult expiredSession() {
+		return new CheckoutSessionResult(SESSION_ID, null, "expired", null);
+	}
+
+	private static CheckoutSessionResult completeSession() {
+		return new CheckoutSessionResult(SESSION_ID, null, "complete", "pi_test_1");
+	}
+
+	private static Payment readyWithoutSession() {
+		return Payment.create(
+						PAYMENT_UUID,
+						TRADE,
+						BUYER,
+						PRODUCT,
+						Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+						PaymentMethod.CARD,
+						PaymentProvider.STRIPE,
+						"Nike Dunk Low",
+						"PAYMENT",
+						"2026-01",
+						Instant.parse("2026-01-01T00:00:00Z"),
+						"idem-cancel-1",
+						PaymentChangeSource.USER)
+				.payment();
+	}
+
+	private static Payment processingWithSession() {
+		Payment payment = readyWithoutSession();
+		payment.attachCheckoutSession(SESSION_ID, PaymentChangeSource.SYSTEM);
+		return payment;
+	}
+
+	private static Payment canceledCopy(Payment source) {
+		return Payment.restore(
+				source.getPaymentUuid(),
+				source.getTradeUuid(),
+				source.getBuyerUuid(),
+				source.getProductUuid(),
+				source.getAmount(),
+				source.getMethod(),
+				source.getProvider(),
+				source.getProductNameSnapshot(),
+				source.getTermsCode(),
+				source.getTermsVersion(),
+				source.getTermsAgreedAt(),
+				source.getIdempotencyKey(),
+				PaymentStatus.CANCELED,
+				source.getProviderSessionId(),
+				source.getProviderIntentId(),
+				source.getProviderChargeId(),
+				null,
+				null,
+				CANCELED_AT,
+				null,
+				null);
+	}
+
+	private static Payment canceledPayment() {
+		return Payment.restore(
+				PAYMENT_UUID,
+				TRADE,
+				BUYER,
+				PRODUCT,
+				Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"Nike Dunk Low",
+				"PAYMENT",
+				"2026-01",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				"idem-cancel-1",
+				PaymentStatus.CANCELED,
+				SESSION_ID,
+				null,
+				null,
+				null,
+				null,
+				CANCELED_AT,
+				null,
+				null);
+	}
+
+	private static Payment succeededPayment() {
+		return paymentIn(PaymentStatus.SUCCEEDED);
+	}
+
+	private static Payment paymentIn(PaymentStatus status) {
+		Instant approvedAt = status == PaymentStatus.SUCCEEDED || status == PaymentStatus.REFUNDED
+				? Instant.parse("2026-01-01T00:30:00Z")
+				: null;
+		Instant failedAt = status == PaymentStatus.FAILED ? Instant.parse("2026-01-01T00:30:00Z") : null;
+		return Payment.restore(
+				PAYMENT_UUID,
+				TRADE,
+				BUYER,
+				PRODUCT,
+				Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"Nike Dunk Low",
+				"PAYMENT",
+				"2026-01",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				"idem-cancel-1",
+				status,
+				SESSION_ID,
+				status == PaymentStatus.READY ? null : "pi_test_1",
+				status == PaymentStatus.SUCCEEDED || status == PaymentStatus.REFUNDED ? "ch_test_1" : null,
+				approvedAt,
+				failedAt,
+				null,
+				status == PaymentStatus.FAILED ? "card_declined" : null,
+				status == PaymentStatus.FAILED ? "카드 거절" : null);
+	}
+}

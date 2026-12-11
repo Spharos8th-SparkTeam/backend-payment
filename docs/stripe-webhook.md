@@ -84,6 +84,8 @@ Checkout Session / PaymentIntent metadata에 `environment`를 넣는다.
 - `FAILED` 재처리 가능. `PROCESSED`는 FAILED로 덮어쓰지 않음
 - 최종 TX에서 webhook 행 잠금 + 결제 CAS + `payment_status_log` 원자 반영
 - Stripe API 호출은 DB 트랜잭션 밖
+- 취소 API(`USER`)와 `checkout.session.expired`(`WEBHOOK`)가 경합하면 CAS 승자만 이력을 남긴다. 이미 `CANCELED`면 웹훅/취소 모두 멱등 처리한다.
+- 승인(`SUCCEEDED`) 이후 expired/cancel은 상태를 역전하지 않는다.
 
 ## 로컬 테스트 (Stripe CLI)
 
@@ -129,4 +131,6 @@ ORDER BY created_at;
 
 ## 제외 범위
 
-구매 서비스 결과 전달, 취소/환불 API, 환불 웹훅, Kafka/Outbox, 배치 정합성.
+구매 서비스 결과 전달, 환불 API, 환불 웹훅, Outbox, 배치 정합성.
+
+승인 전 결제 취소 API는 `docs/payment-cancel.md`를 참고한다.

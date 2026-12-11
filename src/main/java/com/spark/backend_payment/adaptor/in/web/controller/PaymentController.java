@@ -2,8 +2,11 @@ package com.spark.backend_payment.adaptor.in.web.controller;
 
 import com.spark.backend_payment.adaptor.in.web.auth.LoginMember;
 import com.spark.backend_payment.adaptor.in.web.request.CreatePaymentRequest;
+import com.spark.backend_payment.adaptor.in.web.response.CancelPaymentResponse;
 import com.spark.backend_payment.adaptor.in.web.response.CreatePaymentResponse;
 import com.spark.backend_payment.adaptor.in.web.response.PaymentDetailResponse;
+import com.spark.backend_payment.application.port.in.CancelPaymentResult;
+import com.spark.backend_payment.application.port.in.CancelPaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
@@ -40,14 +43,17 @@ public class PaymentController {
 
 	private final GetPaymentDetailUseCase getPaymentDetailUseCase;
 	private final CreatePaymentUseCase createPaymentUseCase;
+	private final CancelPaymentUseCase cancelPaymentUseCase;
 	private final LoginMember loginMember;
 
 	public PaymentController(
 			GetPaymentDetailUseCase getPaymentDetailUseCase,
 			CreatePaymentUseCase createPaymentUseCase,
+			CancelPaymentUseCase cancelPaymentUseCase,
 			LoginMember loginMember) {
 		this.getPaymentDetailUseCase = getPaymentDetailUseCase;
 		this.createPaymentUseCase = createPaymentUseCase;
+		this.cancelPaymentUseCase = cancelPaymentUseCase;
 		this.loginMember = loginMember;
 	}
 
@@ -109,5 +115,25 @@ public class PaymentController {
 		PaymentDetailResult result =
 				getPaymentDetailUseCase.getPaymentDetail(paymentUuid, authenticatedMemberUuid, Instant.now());
 		return ApiResponse.success(PaymentDetailResponse.from(result));
+	}
+
+	@Operation(
+			summary = "결제 취소",
+			description = "승인 전(READY/PROCESSING) 결제를 취소한다. Stripe Checkout Session이 open이면 Expire한다.")
+	@PostMapping("/{paymentUuid}/cancel")
+	public ApiResponse<CancelPaymentResponse> cancelPayment(
+			@PathVariable UUID paymentUuid,
+			@Parameter(
+							name = LoginMember.MEMBER_UUID_HEADER,
+							description = "Gateway가 전달하는 인증된 회원 UUID",
+							required = true,
+							in = ParameterIn.HEADER,
+							schema = @Schema(type = "string", format = "uuid"))
+					@RequestHeader(LoginMember.MEMBER_UUID_HEADER)
+					UUID memberUuid) {
+		UUID authenticatedMemberUuid = loginMember.requireMatching(memberUuid);
+		CancelPaymentResult result =
+				cancelPaymentUseCase.cancelPayment(paymentUuid, authenticatedMemberUuid);
+		return ApiResponse.success(CancelPaymentResponse.from(result));
 	}
 }
