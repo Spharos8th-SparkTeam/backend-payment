@@ -324,6 +324,35 @@ public class Payment {
 		return Optional.of(statusChange);
 	}
 
+	/**
+	 * Session 미연결 READY 복구 취소: Stripe Session ID를 기록한 뒤 READY → CANCELED 한다.
+	 * PROCESSING 이력을 남기지 않고, 만료 Webhook이 Session ID로 결제를 찾을 수 있게 한다.
+	 */
+	public Optional<PaymentStatusChange> cancelWithProviderSession(
+			String providerSessionId, String reason, PaymentChangeSource source, Instant now) {
+		requireText(providerSessionId, MAX_PROVIDER_ID_LENGTH, "PG 결제 세션 식별자");
+		requireText(reason, MAX_REASON_LENGTH, "취소 사유");
+		requireNonNull(source, "변경 주체");
+		requireNonNull(now, "처리 시각");
+
+		if (status == PaymentStatus.CANCELED) {
+			if (providerSessionId.equals(this.providerSessionId)) {
+				return Optional.empty();
+			}
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 세션으로 취소된 결제입니다.");
+		}
+		if (this.providerSessionId != null && !providerSessionId.equals(this.providerSessionId)) {
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 세션이 연결된 결제입니다.");
+		}
+		if (status != PaymentStatus.READY && status != PaymentStatus.PROCESSING) {
+			throw new InvalidPaymentStateTransitionException(
+					"허용되지 않는 결제 상태 전이입니다. from=" + status + ", to=" + PaymentStatus.CANCELED);
+		}
+
+		this.providerSessionId = providerSessionId;
+		return cancel(reason, source, now);
+	}
+
 	// 전액 환불만 허용
 	public Optional<PaymentStatusChange> refund(
 			Money refundedAmount, String reason, PaymentChangeSource source) {

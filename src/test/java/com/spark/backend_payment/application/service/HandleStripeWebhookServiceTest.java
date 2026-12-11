@@ -383,6 +383,27 @@ class HandleStripeWebhookServiceTest {
 	}
 
 	@Test
+	@DisplayName("이미 CANCELED 결제에 expired 는 Session ID로 조회하고 이력 없이 멱등 처리한다")
+	void expiredOnCanceledPaymentIsIdempotent() {
+		Payment canceled = processingPayment();
+		canceled.cancel("사용자 결제 취소", PaymentChangeSource.USER, Instant.parse("2026-01-01T01:00:00Z"));
+		when(verificationPort.verify("payload", "sig")).thenReturn(expiredEvent("local"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "checkout.session.expired"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRepositoryPort.findByProviderSessionId(SESSION_ID))
+				.thenReturn(Optional.of(canceled));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+		when(paymentRepositoryPort.findByProviderSessionIdForUpdate(SESSION_ID))
+				.thenReturn(Optional.of(canceled));
+
+		service.handleWebhook("payload", "sig");
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
+	}
+
+	@Test
 	@DisplayName("SUCCEEDED 결제에 대한 expired 는 상태를 바꾸지 않는다")
 	void expiredDoesNotReverseSucceeded() {
 		Payment succeeded = processingPayment();

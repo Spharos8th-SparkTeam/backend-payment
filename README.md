@@ -215,7 +215,7 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - 허용 상태: `READY`/`PROCESSING`. `SUCCEEDED`/`FAILED`/`REFUNDED`는 409 (`INVALID_PAYMENT_STATE`)
 - Session `open` → Stripe Expire 후 DB `CANCELED` (`change_source=USER`, 사유 `"사용자 결제 취소"`)
 - Session `expired` → Expire 생략 후 DB 취소. `complete` → 취소 거부(409)
-- Session 미연결 READY → 생성과 동일 Stripe 멱등 키로 복구. 진행 중/불확실/멱등 키 24h 경과 시 409. 미생성 확정 또는 복구 Session expire 후 `CANCELED`
+- Session 미연결 READY → 생성과 동일 Stripe 멱등 키로 복구. 진행 중/복구 거절(인증·권한·검증)/불확실/멱등 키 24h 경과 시 409(DB 유지). 복구 Session expire 후 Session ID와 함께 `CANCELED`
 - Stripe 조회/Expire/복구 결과가 불확실하면 DB를 `CANCELED`로 바꾸지 않음 (502 `BAD_GATEWAY` 등)
 - 취소 완료 후 동일 거래는 신규 결제 요청 가능 (`FAILED`/`CANCELED`만 슬롯 해제)
 - 상세 정책: `docs/payment-cancel.md`

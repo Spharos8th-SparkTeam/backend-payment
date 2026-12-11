@@ -605,6 +605,39 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("READY에서 Session ID를 기록하며 CANCELED로 전이한다")
+	void cancelsReadyWithProviderSession() {
+		Payment payment = paymentIn(PaymentStatus.READY);
+
+		Optional<PaymentStatusChange> change = payment.cancelWithProviderSession(
+				"cs_recovered_1", "사용자 취소", PaymentChangeSource.USER, NOW);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CANCELED);
+		assertThat(payment.getProviderSessionId()).isEqualTo("cs_recovered_1");
+		assertThat(payment.getCanceledAt()).isEqualTo(NOW);
+		assertThat(change)
+				.contains(
+						new PaymentStatusChange(
+								PaymentStatus.READY,
+								PaymentStatus.CANCELED,
+								PaymentChangeSource.USER,
+								"사용자 취소"));
+	}
+
+	@Test
+	@DisplayName("동일 Session으로 이미 CANCELED면 cancelWithProviderSession은 이력을 남기지 않는다")
+	void ignoresDuplicateCancelWithSameProviderSession() {
+		Payment payment = paymentIn(PaymentStatus.READY);
+		payment.cancelWithProviderSession("cs_recovered_1", "사용자 취소", PaymentChangeSource.USER, NOW);
+
+		Optional<PaymentStatusChange> change = payment.cancelWithProviderSession(
+				"cs_recovered_1", "사용자 취소", PaymentChangeSource.USER, NOW.plusSeconds(60));
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getCanceledAt()).isEqualTo(NOW);
+	}
+
+	@Test
 	@DisplayName("SUCCEEDED 결제는 취소할 수 없고 환불 절차를 거쳐야 한다")
 	void cannotCancelAfterSuccess() {
 		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);

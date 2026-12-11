@@ -37,7 +37,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * 성공(기존 canceledAt 유지)한다.
  *
  * <p>READY + Session 미연결은 Session 미생성을 단정하지 않는다. 결제 생성과 동일한 Stripe 멱등 키로
- * 복구를 시도하고, 미생성 확정·복구 Session 상태·멱등 키 보존 기간에 따라 분기한다.
+ * Session을 복구한 뒤에만 취소한다. 복구 거절·인증/권한·검증 오류·불확실 결과는 DB를 유지한다.
  */
 @Slf4j
 @Service
@@ -111,8 +111,8 @@ public class CancelPaymentService implements CancelPaymentUseCase {
 	/**
 	 * READY + Session 미연결 복구/취소.
 	 *
-	 * <p>생성 중·결과 불확실·멱등 키 만료 가능 구간에서는 DB를 바꾸지 않는다. Stripe가 Session
-	 * 미생성을 확정하거나, 동일 멱등 키로 Session을 복구한 뒤에만 취소를 커밋한다.
+	 * <p>동일 Stripe 멱등 키로 Session을 복구한 뒤에만 취소한다. 생성 진행 중·복구 거절(인증·권한·검증
+	 * 포함)·결과 불확실·멱등 키 만료 가능 구간에서는 READY와 활성 슬롯을 유지한다.
 	 */
 	private CancelPaymentResult cancelReadyWithoutAttachedSession(Payment payment) {
 		if (payment.getStatus() != PaymentStatus.READY) {
@@ -141,15 +141,14 @@ public class CancelPaymentService implements CancelPaymentUseCase {
 							StripeCheckoutIdempotencyKeys.forCheckoutSession(payment.getPaymentUuid()),
 							stripeProperties.getEnvironment()));
 		} catch (CheckoutSessionCreationInProgressException inProgress) {
-			// 생성 진행 중 — 임의 취소하지 않고 재시도 유도
 			throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
 		} catch (CheckoutSessionCreationRejectedException rejected) {
-			// Session 미생성 확정 — Session 없이 CANCELED
-			log.info(
-					"Checkout Session 미생성 확정 후 취소. paymentUuid={}, failureCode={}",
+			// 거절만으로 기존 Session 부재를 입증하지 않는다. 인증·권한·검증·기타 거절 모두 DB 유지.
+			log.warn(
+					"Checkout Session 복구 거절로 취소하지 않음. paymentUuid={}, failureCode={}",
 					payment.getPaymentUuid(),
 					rejected.getFailureCode());
-			return commitUserCancelWithoutSession(payment.getPaymentUuid());
+			throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
 		}
 
 		ensureCheckoutSessionExpired(recovered.sessionId());
@@ -199,11 +198,10 @@ public class CancelPaymentService implements CancelPaymentUseCase {
 	}
 
 	/**
-	 * @param allowMissingSession true면 DB에 Session이 아직 없어도(복구만 하고 attach 전) 취소 허용.
-	 *     복구 Session ID와 DB Session이 다르면 거절한다.
+	 * @param persistRecoveredSession true면 DB에 Session이 없을 때 복구 Session ID를 취소와 함께 저장한다.
 	 */
 	private CancelPaymentResult commitUserCancel(
-			UUID paymentUuid, String expectedSessionId, boolean allowMissingSession) {
+			UUID paymentUuid, String expectedSessionId, boolean persistRecoveredSession) {
 		Instant now = clock.instant();
 		try {
 			transactionTemplate.executeWithoutResult(status -> {
@@ -217,69 +215,32 @@ public class CancelPaymentService implements CancelPaymentUseCase {
 				assertCancelableStatus(current.getStatus());
 
 				String attachedSessionId = current.getProviderSessionId();
+				PaymentStatusChange change;
 				if (attachedSessionId == null || attachedSessionId.isBlank()) {
-					if (!allowMissingSession) {
+					if (!persistRecoveredSession) {
 						throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
 					}
-					// 생성 경로가 동시에 Session을 붙이기 전이면, Stripe측은 이미 expire된 복구 Session이다.
+					change = current
+							.cancelWithProviderSession(
+									expectedSessionId, USER_CANCEL_REASON, PaymentChangeSource.USER, now)
+							.orElse(null);
 				} else if (!expectedSessionId.equals(attachedSessionId)) {
 					throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+				} else {
+					change = current
+							.cancel(USER_CANCEL_REASON, PaymentChangeSource.USER, now)
+							.orElse(null);
 				}
 
-				PaymentStatusChange change = current
-						.cancel(USER_CANCEL_REASON, PaymentChangeSource.USER, now)
-						.orElse(null);
 				if (change != null) {
 					paymentRepositoryPort.update(current, change);
 					log.info(
-							"결제 취소 반영. paymentUuid={}, from={}, to={}, source={}",
+							"결제 취소 반영. paymentUuid={}, from={}, to={}, source={}, sessionId={}",
 							paymentUuid,
 							change.previousStatus(),
 							change.currentStatus(),
-							PaymentChangeSource.USER);
-				}
-			});
-		} catch (ConcurrentPaymentUpdateException concurrent) {
-			return resolveAfterConcurrentCancel(paymentUuid, concurrent);
-		} catch (InvalidPaymentStateTransitionException invalid) {
-			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
-		}
-
-		return requireCanceledResult(paymentUuid);
-	}
-
-	private CancelPaymentResult commitUserCancelWithoutSession(UUID paymentUuid) {
-		Instant now = clock.instant();
-		try {
-			transactionTemplate.executeWithoutResult(status -> {
-				Payment current = paymentRepositoryPort
-						.findByPaymentUuidForUpdate(paymentUuid)
-						.orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
-
-				if (current.getStatus() == PaymentStatus.CANCELED) {
-					return;
-				}
-				assertCancelableStatus(current.getStatus());
-
-				// 생성 경로가 Session을 연결했으면 이 경로로 닫지 않는다. 재시도 시 Session 경로로 간다.
-				if (current.getProviderSessionId() != null && !current.getProviderSessionId().isBlank()) {
-					throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
-				}
-				if (current.getStatus() != PaymentStatus.READY) {
-					throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
-				}
-
-				PaymentStatusChange change = current
-						.cancel(USER_CANCEL_REASON, PaymentChangeSource.USER, now)
-						.orElse(null);
-				if (change != null) {
-					paymentRepositoryPort.update(current, change);
-					log.info(
-							"Session 미생성 확정 결제 취소. paymentUuid={}, from={}, to={}, source={}",
-							paymentUuid,
-							change.previousStatus(),
-							change.currentStatus(),
-							PaymentChangeSource.USER);
+							PaymentChangeSource.USER,
+							current.getProviderSessionId());
 				}
 			});
 		} catch (ConcurrentPaymentUpdateException concurrent) {

@@ -28,15 +28,15 @@ Session이 없다는 이유만으로 바로 `CANCELED`하지 않는다. Stripe�
 
 | 상황 | 처리 |
 |---|---|
-| Session 생성 진행 중 (`idempotency_key_in_use`) | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`) — 재시도 |
-| Session 미생성 확정 (Stripe 확정 거절) | DB `CANCELED` (Session expire 없음) |
-| 복구된 Session이 `open` | Expire 성공 후 `CANCELED` |
-| 복구된 Session이 `expired` | DB `CANCELED` |
+| Session 생성 진행 중 (`idempotency_key_in_use`) | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`) — 재시도. DB 유지 |
+| 복구 거절(인증·권한·요청 검증 등 `CheckoutSessionCreationRejectedException`) | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`). **미생성으로 단정하지 않음**. DB 유지 |
+| 복구된 Session이 `open` | Expire 성공 후 Session ID 저장과 함께 `CANCELED` |
+| 복구된 Session이 `expired` | Session ID 저장과 함께 `CANCELED` |
 | 복구된 Session이 `complete` | 거절 (`INVALID_PAYMENT_STATE`) — 승인 Webhook 대기 |
 | Stripe 연결/결과 불확실 | DB 유지 (`BAD_GATEWAY` 등) |
 | 멱등 키 보존 기간 경과 | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`) — 재생성하지 않음 |
 
-복구 Session을 expire한 뒤 커밋할 때, 생성 경로가 아직 Session을 attach하지 않았어도(DB `provider_session_id` null) 취소할 수 있다. 커밋 직전에 다른 Session ID가 연결되어 있으면 거절하고 재시도한다. 미생성 확정 경로에서 커밋 전 Session이 연결되면 거절하고 Session 경로로 재시도한다.
+복구 Session을 expire한 뒤 짧은 TX에서 `provider_session_id`와 `CANCELED`를 함께 커밋한다. 만료 Webhook이 Session ID로 결제를 조회할 수 있고, 이미 `CANCELED`면 이력 없이 멱등 처리한다. 커밋 직전에 다른 Session ID가 연결되어 있으면 거절하고 재시도한다.
 
 ## Stripe Session (이미 연결된 경우)
 

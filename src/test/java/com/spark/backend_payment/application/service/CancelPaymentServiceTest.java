@@ -110,32 +110,62 @@ class CancelPaymentServiceTest {
 	}
 
 	@Test
-	@DisplayName("Session 미생성이 확실하면 Session 없이 USER 출처로 CANCELED한다")
-	void cancelsWhenSessionCreationDefinitelyRejected() {
-		Payment ready = readyWithoutSession();
+	@DisplayName("복구 거절(요청 검증) 시 DB 상태를 유지한다")
+	void keepsDbWhenRecoveryRejectedByValidation() {
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
-				.thenReturn(Optional.of(ready), Optional.of(canceledCopy(ready)));
-		when(stripeCheckoutPort.createCheckoutSession(any()))
-				.thenThrow(new CheckoutSessionCreationRejectedException("card_error", "거절"));
-		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
 				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException("parameter_invalid", "검증 거절"));
 
-		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
 
-		assertThat(result.status()).isEqualTo("CANCELED");
 		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
-		ArgumentCaptor<PaymentStatusChange> changeCaptor = ArgumentCaptor.forClass(PaymentStatusChange.class);
-		verify(paymentRepositoryPort).update(any(), changeCaptor.capture());
-		assertThat(changeCaptor.getValue().changeSource()).isEqualTo(PaymentChangeSource.USER);
-		assertThat(changeCaptor.getValue().reason()).isEqualTo(CancelPaymentService.USER_CANCEL_REASON);
+		verify(paymentRepositoryPort, never()).update(any(), any());
 	}
 
 	@Test
-	@DisplayName("Stripe Session 생성 성공 후 DB 미저장이면 멱등 키로 복구해 open Session을 Expire 후 취소한다")
+	@DisplayName("복구 거절(인증) 시 DB 상태를 유지한다")
+	void keepsDbWhenRecoveryRejectedByAuthentication() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException(
+						"AuthenticationException", "인증 실패"));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("복구 거절(권한) 시 DB 상태를 유지한다")
+	void keepsDbWhenRecoveryRejectedByPermission() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException("PermissionException", "권한 없음"));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Stripe Session 생성 성공 후 DB 미저장이면 복구 Session ID를 저장하며 취소한다")
 	void recoversOpenSessionCreatedButNotAttachedThenCancels() {
 		Payment ready = readyWithoutSession();
+		Payment canceledWithSession = canceledCopy(ready);
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
-				.thenReturn(Optional.of(ready), Optional.of(canceledCopy(ready)));
+				.thenReturn(Optional.of(ready), Optional.of(canceledWithSession));
 		when(stripeCheckoutPort.createCheckoutSession(any())).thenReturn(openSession());
 		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
 				.thenReturn(Optional.of(openSession()));
@@ -154,11 +184,19 @@ class CancelPaymentServiceTest {
 				.isEqualTo(StripeCheckoutIdempotencyKeys.forCheckoutSession(PAYMENT_UUID));
 		assertThat(commandCaptor.getValue().environment()).isEqualTo(ENVIRONMENT);
 		verify(stripeCheckoutPort).expireCheckoutSession(SESSION_ID);
-		verify(paymentRepositoryPort).update(any(), any());
+
+		ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
+		ArgumentCaptor<PaymentStatusChange> changeCaptor = ArgumentCaptor.forClass(PaymentStatusChange.class);
+		verify(paymentRepositoryPort).update(paymentCaptor.capture(), changeCaptor.capture());
+		assertThat(paymentCaptor.getValue().getProviderSessionId()).isEqualTo(SESSION_ID);
+		assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.CANCELED);
+		assertThat(changeCaptor.getValue().previousStatus()).isEqualTo(PaymentStatus.READY);
+		assertThat(changeCaptor.getValue().currentStatus()).isEqualTo(PaymentStatus.CANCELED);
+		assertThat(changeCaptor.getValue().changeSource()).isEqualTo(PaymentChangeSource.USER);
 	}
 
 	@Test
-	@DisplayName("복구된 Session이 expired면 Expire 없이 CANCELED한다")
+	@DisplayName("복구된 Session이 expired면 Expire 없이 Session ID를 저장하며 CANCELED한다")
 	void cancelsWhenRecoveredSessionAlreadyExpired() {
 		Payment ready = readyWithoutSession();
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
@@ -173,7 +211,9 @@ class CancelPaymentServiceTest {
 
 		assertThat(result.status()).isEqualTo("CANCELED");
 		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
-		verify(paymentRepositoryPort).update(any(), any());
+		ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
+		verify(paymentRepositoryPort).update(paymentCaptor.capture(), any());
+		assertThat(paymentCaptor.getValue().getProviderSessionId()).isEqualTo(SESSION_ID);
 	}
 
 	@Test
@@ -223,24 +263,6 @@ class CancelPaymentServiceTest {
 				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
 
 		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
-		verify(paymentRepositoryPort, never()).update(any(), any());
-	}
-
-	@Test
-	@DisplayName("미생성 확정 취소 커밋 전에 Session이 연결되면 거절하고 DB를 유지한다")
-	void rejectsNoSessionCancelWhenPeerAttachedSession() {
-		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
-				.thenReturn(Optional.of(readyWithoutSession()));
-		when(stripeCheckoutPort.createCheckoutSession(any()))
-				.thenThrow(new CheckoutSessionCreationRejectedException("card_error", "거절"));
-		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
-				.thenReturn(Optional.of(processingWithSession()));
-
-		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
-				.isInstanceOf(BusinessException.class)
-				.extracting(ex -> ((BusinessException) ex).getErrorCode())
-				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
-
 		verify(paymentRepositoryPort, never()).update(any(), any());
 	}
 
@@ -567,6 +589,7 @@ class CancelPaymentServiceTest {
 	}
 
 	private static Payment canceledCopy(Payment source) {
+		String sessionId = source.getProviderSessionId() == null ? SESSION_ID : source.getProviderSessionId();
 		return Payment.restore(
 				source.getPaymentUuid(),
 				source.getTradeUuid(),
@@ -581,7 +604,7 @@ class CancelPaymentServiceTest {
 				source.getTermsAgreedAt(),
 				source.getIdempotencyKey(),
 				PaymentStatus.CANCELED,
-				source.getProviderSessionId(),
+				sessionId,
 				source.getProviderIntentId(),
 				source.getProviderChargeId(),
 				null,
