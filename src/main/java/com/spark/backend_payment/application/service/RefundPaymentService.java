@@ -9,6 +9,7 @@ import com.spark.backend_payment.application.port.out.StripeRefundPort.CreateRef
 import com.spark.backend_payment.application.port.out.StripeRefundPort.RefundResult;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.config.PaymentProperties;
 import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
@@ -55,6 +56,7 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 	private final PaymentRefundRepositoryPort paymentRefundRepositoryPort;
 	private final StripeRefundPort stripeRefundPort;
 	private final StripeProperties stripeProperties;
+	private final PaymentProperties paymentProperties;
 	private final TransactionTemplate transactionTemplate;
 	private final Clock clock;
 
@@ -64,12 +66,14 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			PaymentRefundRepositoryPort paymentRefundRepositoryPort,
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
+			PaymentProperties paymentProperties,
 			TransactionTemplate transactionTemplate) {
 		this(
 				paymentRepositoryPort,
 				paymentRefundRepositoryPort,
 				stripeRefundPort,
 				stripeProperties,
+				paymentProperties,
 				transactionTemplate,
 				Clock.systemUTC());
 	}
@@ -79,12 +83,14 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			PaymentRefundRepositoryPort paymentRefundRepositoryPort,
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
+			PaymentProperties paymentProperties,
 			TransactionTemplate transactionTemplate,
 			Clock clock) {
 		this.paymentRepositoryPort = paymentRepositoryPort;
 		this.paymentRefundRepositoryPort = paymentRefundRepositoryPort;
 		this.stripeRefundPort = stripeRefundPort;
 		this.stripeProperties = stripeProperties;
+		this.paymentProperties = paymentProperties;
 		this.transactionTemplate = transactionTemplate;
 		this.clock = clock;
 	}
@@ -94,6 +100,9 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			UUID paymentUuid, UUID buyerUuid, String reason, String idempotencyKey) {
 		Objects.requireNonNull(paymentUuid, "paymentUuid");
 		Objects.requireNonNull(buyerUuid, "buyerUuid");
+		if (!paymentProperties.getRefund().isEnabled()) {
+			throw new BusinessException(ErrorCode.FORBIDDEN);
+		}
 		if (reason == null || reason.isBlank()) {
 			throw new BusinessException(ErrorCode.INVALID_INPUT_VALUE);
 		}
@@ -111,28 +120,22 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			return reuseExistingRefund(payment, byKey.get(), reason);
 		}
 
-		if (payment.getStatus() == PaymentStatus.REFUNDED) {
-			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
-		}
-		if (payment.getStatus() != PaymentStatus.SUCCEEDED) {
-			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+		ClaimOutcome claim = claimNewOrExistingRefund(payment, reason, idempotencyKey);
+		if (!claim.newlyCreated()) {
+			return reuseExistingRefund(payment, claim.refund(), reason);
 		}
 
-		assertNoBlockingRefund(paymentUuid);
-
-		PaymentRefund refund = claimNewRefund(payment, reason, idempotencyKey);
-		RefundResult stripeResult = createStripeRefund(payment, refund);
-		return applyStripeResult(paymentUuid, refund.getRefundUuid(), stripeResult);
+		// Stripe에는 검증된 동일 paymentUuid/refundUuid만 전달한다.
+		Payment stripePayment = paymentRepositoryPort
+				.findByPaymentUuid(claim.refund().getPaymentUuid())
+				.orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
+		RefundResult stripeResult = createStripeRefund(stripePayment, claim.refund());
+		return applyStripeResult(claim.refund().getPaymentUuid(), claim.refund().getRefundUuid(), stripeResult);
 	}
 
 	private RefundPaymentResult reuseExistingRefund(
 			Payment payment, PaymentRefund existing, String reason) {
-		if (!existing.getPaymentUuid().equals(payment.getPaymentUuid())) {
-			throw new IdempotencyKeyConflictException("동일한 멱등 키에 다른 결제 환불이 존재합니다.");
-		}
-		if (!existing.getReason().equals(reason)) {
-			throw new IdempotencyKeyConflictException("동일한 멱등 키에 다른 요청 내용이 전달되었습니다.");
-		}
+		assertReusableExistingRefund(payment.getPaymentUuid(), reason, existing);
 
 		if (existing.getStatus() == RefundStatus.SUCCEEDED
 				|| existing.getStatus() == RefundStatus.FAILED
@@ -161,8 +164,27 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
 
-		RefundResult created = createStripeRefund(payment, existing);
+		Payment stripePayment = paymentRepositoryPort
+				.findByPaymentUuid(existing.getPaymentUuid())
+				.orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
+		RefundResult created = createStripeRefund(stripePayment, existing);
 		return applyStripeResult(payment.getPaymentUuid(), existing.getRefundUuid(), created);
+	}
+
+	/**
+	 * 기존 환불 재사용 전 요청 일치 검증. 최초 조회·동시성 race·UNIQUE 충돌 복구 경로에 공통 적용.
+	 */
+	static void assertReusableExistingRefund(
+			UUID requestedPaymentUuid, String requestedReason, PaymentRefund existing) {
+		Objects.requireNonNull(requestedPaymentUuid, "requestedPaymentUuid");
+		Objects.requireNonNull(requestedReason, "requestedReason");
+		Objects.requireNonNull(existing, "existing");
+		if (!existing.getPaymentUuid().equals(requestedPaymentUuid)) {
+			throw new IdempotencyKeyConflictException("동일한 멱등 키에 다른 결제 환불이 존재합니다.");
+		}
+		if (!existing.getReason().equals(requestedReason)) {
+			throw new IdempotencyKeyConflictException("동일한 멱등 키에 다른 요청 내용이 전달되었습니다.");
+		}
 	}
 
 	static boolean isWithinStripeIdempotencyRetention(Instant createdAt, Instant now) {
@@ -179,7 +201,12 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 		}
 	}
 
-	private PaymentRefund claimNewRefund(Payment payment, String reason, String idempotencyKey) {
+	/**
+	 * 잠금 획득 후 동일 멱등 키를 신규 환불 가능 검사보다 먼저 확인한다. UNIQUE 충돌 시 롤백된 TX 밖에서
+	 * 재조회·검증한다.
+	 */
+	private ClaimOutcome claimNewOrExistingRefund(
+			Payment payment, String reason, String idempotencyKey) {
 		UUID refundUuid = UUID.randomUUID();
 		try {
 			return transactionTemplate.execute(status -> {
@@ -187,37 +214,39 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 						.findByPaymentUuidForUpdate(payment.getPaymentUuid())
 						.orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
 
+				Optional<PaymentRefund> raced =
+						paymentRefundRepositoryPort.findByIdempotencyKey(idempotencyKey);
+				if (raced.isPresent()) {
+					assertReusableExistingRefund(current.getPaymentUuid(), reason, raced.get());
+					return new ClaimOutcome(raced.get(), false);
+				}
+
 				if (current.getStatus() != PaymentStatus.SUCCEEDED) {
 					throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 				}
 
-				List<PaymentRefund> refunds =
-						paymentRefundRepositoryPort.findByPaymentUuid(current.getPaymentUuid());
-				if (refunds.stream().anyMatch(PaymentRefund::blocksNewRefund)) {
-					throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
-				}
-
-				Optional<PaymentRefund> raced =
-						paymentRefundRepositoryPort.findByIdempotencyKey(idempotencyKey);
-				if (raced.isPresent()) {
-					return raced.get();
-				}
+				assertNoBlockingRefund(current.getPaymentUuid());
 
 				PaymentRefund refund = PaymentRefund.request(refundUuid, current, reason, idempotencyKey);
 				paymentRefundRepositoryPort.insert(refund);
-				return refund;
+				return new ClaimOutcome(refund, true);
 			});
 		} catch (IdempotencyKeyConflictException conflict) {
+			// insert UNIQUE 충돌로 TX는 rollback-only. 새 조회는 롤백된 TX 밖에서 수행한다.
 			PaymentRefund existing = paymentRefundRepositoryPort
 					.findByIdempotencyKey(idempotencyKey)
 					.orElseThrow(() -> conflict);
-			return existing;
+			assertReusableExistingRefund(payment.getPaymentUuid(), reason, existing);
+			return new ClaimOutcome(existing, false);
 		} catch (RefundNotAllowedException notAllowed) {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
 	}
 
 	private RefundResult createStripeRefund(Payment payment, PaymentRefund refund) {
+		if (!payment.getPaymentUuid().equals(refund.getPaymentUuid())) {
+			throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+		}
 		String paymentIntentId = payment.getProviderIntentId();
 		String chargeId = payment.getProviderChargeId();
 		if ((paymentIntentId == null || paymentIntentId.isBlank())
@@ -366,4 +395,6 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 				refund.getAmount().getCurrency().name(),
 				refund.getCompletedAt());
 	}
+
+	private record ClaimOutcome(PaymentRefund refund, boolean newlyCreated) {}
 }

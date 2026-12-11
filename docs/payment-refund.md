@@ -35,6 +35,8 @@ Issue: [#21](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/21)
 - Stripe Refund `succeeded` 확인 시에만 `SUCCEEDED → REFUNDED`
 - `PROCESSING` / `FAILED` 환불 중에는 Payment를 `SUCCEEDED`로 유지
 - 환불 성공 시 `payment_refund` / `payment` / `payment_status_log`를 동일 트랜잭션으로 반영
+- Stripe가 성공 이후 환불 실패를 확정하면(재조회 확인) `PaymentRefund SUCCEEDED→FAILED`, `Payment REFUNDED→SUCCEEDED` 복구. 승인 시각·Intent/Charge 유지, `change_source=WEBHOOK`
+- `charge_for_pending_refund_disputed` 실패는 신규 환불을 막는다(중복 보상 방지). 자동 재환불은 하지 않는다
 
 ## Stripe 연동
 
@@ -62,6 +64,13 @@ Issue: [#21](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/21)
 - 금액·통화·PaymentIntent/Charge·metadata UUID 정합성 검증
 - 종료 상태(SUCCEEDED/FAILED)에 역순 이벤트가 와도 상태를 되돌리지 않음
 - API 응답과 Webhook 동시성은 환불/결제 ForUpdate + CAS로 제어
+
+## 운영 접근 제한
+
+- `payment.refund.enabled` / `PAYMENT_REFUND_ENABLED` 로 환불 API를 제어한다
+- Gateway 경유·서비스 직접 호출 모두 애플리케이션에서 차단한다 (`FORBIDDEN`)
+- local/dev 기본값 `true`, prod 배포 워크플로는 `PAYMENT_REFUND_ENABLED=false`
+- 기존 결제 생성·조회·취소·Webhook에는 영향 없음
 
 ## 제외
 

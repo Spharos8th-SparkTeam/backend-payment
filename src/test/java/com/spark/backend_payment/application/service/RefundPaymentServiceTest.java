@@ -15,6 +15,7 @@ import com.spark.backend_payment.application.port.out.StripeRefundPort.CreateRef
 import com.spark.backend_payment.application.port.out.StripeRefundPort.RefundResult;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.config.PaymentProperties;
 import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
@@ -78,16 +79,20 @@ class RefundPaymentServiceTest {
 	@Mock
 	private TransactionTemplate transactionTemplate;
 
+	private PaymentProperties paymentProperties;
 	private RefundPaymentService service;
 
 	@BeforeEach
 	void setUp() {
 		Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+		paymentProperties = new PaymentProperties();
+		paymentProperties.getRefund().setEnabled(true);
 		service = new RefundPaymentService(
 				paymentRepositoryPort,
 				paymentRefundRepositoryPort,
 				stripeRefundPort,
 				stripeProperties,
+				paymentProperties,
 				transactionTemplate,
 				clock);
 		org.mockito.Mockito.lenient()
@@ -202,6 +207,8 @@ class RefundPaymentServiceTest {
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.of(payment));
 		when(paymentRefundRepositoryPort.findByIdempotencyKey("other-key"))
 				.thenReturn(Optional.empty());
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(copySucceeded(payment)));
 		when(paymentRefundRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
 				.thenReturn(List.of(processingRefund(REFUND_UUID)));
 
@@ -281,12 +288,112 @@ class RefundPaymentServiceTest {
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.of(processing));
 		when(paymentRefundRepositoryPort.findByIdempotencyKey(IDEMPOTENCY_KEY))
 				.thenReturn(Optional.empty());
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingPayment()));
 
 		assertThatThrownBy(
 						() -> service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY))
 				.isInstanceOf(BusinessException.class)
 				.extracting(ex -> ((BusinessException) ex).getErrorCode())
 				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+	}
+
+	@Test
+	@DisplayName("잠금 이후 동일 키 race는 요청 일치 검증 후 기존 환불을 재사용한다")
+	void reusesRacedExistingRefundAfterLock() {
+		Payment payment = succeededPayment();
+		PaymentRefund existing = processingRefund(REFUND_UUID);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.of(payment));
+		when(paymentRefundRepositoryPort.findByIdempotencyKey(IDEMPOTENCY_KEY))
+				.thenReturn(Optional.empty(), Optional.of(existing));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(copySucceeded(payment)));
+
+		RefundPaymentResult result =
+				service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY);
+
+		assertThat(result.refundUuid()).isEqualTo(REFUND_UUID);
+		assertThat(result.refundStatus()).isEqualTo("PROCESSING");
+		verify(stripeRefundPort, never()).createRefund(any());
+		verify(paymentRefundRepositoryPort, never()).insert(any());
+	}
+
+	@Test
+	@DisplayName("UNIQUE 충돌 이후 다른 paymentUuid면 멱등 키 충돌로 거절한다")
+	void rejectsAfterUniqueConflictWhenPaymentUuidDiffers() {
+		Payment payment = succeededPayment();
+		UUID otherPayment = UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+		PaymentRefund other = PaymentRefund.restore(
+				REFUND_UUID,
+				otherPayment,
+				Money.of(new BigDecimal("25.00"), CurrencyCode.USD),
+				REASON,
+				IDEMPOTENCY_KEY,
+				RefundStatus.PROCESSING,
+				PROVIDER_REFUND_ID,
+				null,
+				null,
+				CREATED_AT);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.of(payment));
+		when(paymentRefundRepositoryPort.findByIdempotencyKey(IDEMPOTENCY_KEY))
+				.thenReturn(Optional.empty())
+				.thenReturn(Optional.empty())
+				.thenReturn(Optional.of(other));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(copySucceeded(payment)));
+		when(paymentRefundRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(List.of());
+		org.mockito.Mockito.doThrow(new IdempotencyKeyConflictException("duplicate"))
+				.when(paymentRefundRepositoryPort)
+				.insert(any());
+
+		assertThatThrownBy(
+						() -> service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY))
+				.isInstanceOf(IdempotencyKeyConflictException.class);
+		verify(stripeRefundPort, never()).createRefund(any());
+	}
+
+	@Test
+	@DisplayName("환불 API 비활성화 시 FORBIDDEN을 반환한다")
+	void rejectsWhenRefundDisabled() {
+		paymentProperties.getRefund().setEnabled(false);
+
+		assertThatThrownBy(
+						() -> service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.FORBIDDEN);
+		verify(paymentRepositoryPort, never()).findByPaymentUuid(any());
+	}
+
+	@Test
+	@DisplayName("분쟁 실패 환불이 있으면 신규 환불을 거절한다")
+	void rejectsNewRefundWhenDisputeFailureExists() {
+		Payment payment = succeededPayment();
+		PaymentRefund disputed = PaymentRefund.restore(
+				UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+				PAYMENT_UUID,
+				Money.of(new BigDecimal("25.00"), CurrencyCode.USD),
+				REASON,
+				"old-disputed-key",
+				RefundStatus.FAILED,
+				"re_old",
+				"charge_for_pending_refund_disputed",
+				null,
+				CREATED_AT);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID)).thenReturn(Optional.of(payment));
+		when(paymentRefundRepositoryPort.findByIdempotencyKey(IDEMPOTENCY_KEY))
+				.thenReturn(Optional.empty());
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(copySucceeded(payment)));
+		when(paymentRefundRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(List.of(disputed));
+
+		assertThatThrownBy(
+						() -> service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+		verify(stripeRefundPort, never()).createRefund(any());
 	}
 
 	private static Payment processingPayment() {

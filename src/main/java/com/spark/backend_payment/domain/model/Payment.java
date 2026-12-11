@@ -374,6 +374,28 @@ public class Payment {
 		return Optional.of(changeStatus(PaymentStatus.REFUNDED, source, reason));
 	}
 
+	/**
+	 * 전액 환불 성공 이후 Stripe가 환불 실패를 확정했을 때 Payment를 SUCCEEDED로 복구한다.
+	 * 일반 상태 전이와 구분하며, 승인 시각·Intent/Charge 식별자는 유지한다.
+	 */
+	public Optional<PaymentStatusChange> restoreSucceededAfterRefundFailure(
+			String reason, PaymentChangeSource source) {
+		requireText(reason, MAX_REASON_LENGTH, "복구 사유");
+		requireNonNull(source, "변경 주체");
+
+		if (status == PaymentStatus.SUCCEEDED) {
+			return Optional.empty();
+		}
+		if (status != PaymentStatus.REFUNDED) {
+			throw new InvalidPaymentStateTransitionException(
+					"환불 실패 복구는 REFUNDED에서만 허용됩니다. status=" + status);
+		}
+
+		PaymentStatus previous = status;
+		status = PaymentStatus.SUCCEEDED;
+		return Optional.of(new PaymentStatusChange(previous, PaymentStatus.SUCCEEDED, source, reason));
+	}
+
 	// 결제 존재 여부가 드러나지 않도록 메시지에 결제 정보를 담지 않음
 	public void verifyBuyer(UUID authenticatedBuyerUuid) {
 		if (authenticatedBuyerUuid == null || !buyerUuid.equals(authenticatedBuyerUuid)) {

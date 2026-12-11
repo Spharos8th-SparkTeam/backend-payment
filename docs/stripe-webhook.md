@@ -42,7 +42,7 @@ Gateway 인증 예외가 배포되지 않은 환경에서는 Stripe → Gateway 
 | `checkout.session.expired` | READY/PROCESSING만 `CANCELED`. SUCCEEDED 역전 없음 |
 | `payment_intent.succeeded` | 상태 변경 없음 (중복 승인 방지) |
 | `payment_intent.payment_failed` | 상태 변경 없음 (카드 재시도 가능) |
-| `refund.created` / `refund.updated` / `refund.failed` | 환불 상태 반영. `succeeded` 확정 시에만 Payment `REFUNDED`. 상세는 `docs/payment-refund.md` |
+| `refund.created` / `refund.updated` / `refund.failed` | 환불 상태 반영. `succeeded` 확정 시에만 Payment `REFUNDED`. SUCCEEDED 이후 실패는 Stripe 재조회 후 실제 실패만 복구. 상세는 `docs/payment-refund.md` |
 | `charge.refunded` | **미처리** (이번 구현 제외, 수신 시 unsupported로 PROCESSED) |
 | 그 외 | 상태 변경 없이 PROCESSED |
 

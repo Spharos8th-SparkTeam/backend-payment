@@ -75,6 +75,7 @@ backend-payment/
 | `STRIPE_SECRET_KEY` | Stripe Secret Key (Sandbox/Live) |
 | `STRIPE_WEBHOOK_SECRET` | Webhook Signing Secret (`whsec_…`). **필수** |
 | `STRIPE_ENVIRONMENT` | 환경 식별자 (`local` / `dev` / `prod`). Checkout metadata에 포함 |
+| `PAYMENT_REFUND_ENABLED` | 환불 API 활성 여부. local/dev `true`, 구매 검증 전 prod는 `false` |
 | `STRIPE_CHECKOUT_SUCCESS_URL` | Checkout 성공 리다이렉트 (예: `http://localhost:3000/payments/success`) |
 | `STRIPE_CHECKOUT_CANCEL_URL` | Checkout 취소 리다이렉트 (예: `http://localhost:3000/payments/cancel`) |
 | `PAYMENT_TEST_DB_URL` | 영속성 테스트용 JDBC URL. 미설정 시 `jdbc:mysql://localhost:3306/payment_test?...` |
@@ -236,6 +237,8 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - 활성 환불(READY/PROCESSING/SUCCEEDED)이 있으면 다른 키 신규 거절. `FAILED` 확정 후만 재시도
 - READY 재생성은 환불 생성 시각 기준 Stripe 멱등 키 24시간 이내만. 경과 시 재요청하지 않음
 - Webhook: `refund.created` / `refund.updated` / `refund.failed` (`charge.refunded` 제외)
+- 성공 이후 Stripe 실제 실패(재조회 확정) 시 환불 FAILED·결제 SUCCEEDED 복구. 분쟁 실패는 신규 환불 제한
+- `PAYMENT_REFUND_ENABLED=false`면 환불 API `FORBIDDEN` (Gateway 우회·직접 호출 포함). prod 배포에 false 고정
 - 상세 정책: `docs/payment-refund.md`
 
 ## 영속성 테스트

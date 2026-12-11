@@ -36,3 +36,7 @@ stripe:
   success-url: http://localhost:3000/payments/success
   cancel-url: http://localhost:3000/payments/cancel
   environment: test
+
+payment:
+  refund:
+    enabled: true
