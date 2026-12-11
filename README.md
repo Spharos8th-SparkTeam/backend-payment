@@ -212,11 +212,11 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - 권한: 결제 구매자 본인만. 불일치 시 HTTP 403 (`PAYMENT_ACCESS_DENIED`)
 - 성공: HTTP 200, `ApiResponse` + `{ paymentUuid, status, canceledAt }`
 - 멱등: 이미 `CANCELED`면 기존 `canceledAt` 유지하고 200 반환 (이력 추가 없음)
-- 허용 상태: Session이 연결된 `READY`/`PROCESSING`만. `SUCCEEDED`/`FAILED`/`REFUNDED`는 409 (`INVALID_PAYMENT_STATE`)
+- 허용 상태: `READY`/`PROCESSING`. `SUCCEEDED`/`FAILED`/`REFUNDED`는 409 (`INVALID_PAYMENT_STATE`)
 - Session `open` → Stripe Expire 후 DB `CANCELED` (`change_source=USER`, 사유 `"사용자 결제 취소"`)
 - Session `expired` → Expire 생략 후 DB 취소. `complete` → 취소 거부(409)
-- Session 미연결(생성 중 READY) → 409 (`CHECKOUT_SESSION_UNAVAILABLE`), 재시도 유도. DB를 임의 취소하지 않음
-- Stripe 조회/Expire 결과가 불확실하면 DB를 `CANCELED`로 바꾸지 않음 (502 `BAD_GATEWAY` 등)
+- Session 미연결 READY → 생성과 동일 Stripe 멱등 키로 복구. 진행 중/불확실/멱등 키 24h 경과 시 409. 미생성 확정 또는 복구 Session expire 후 `CANCELED`
+- Stripe 조회/Expire/복구 결과가 불확실하면 DB를 `CANCELED`로 바꾸지 않음 (502 `BAD_GATEWAY` 등)
 - 취소 완료 후 동일 거래는 신규 결제 요청 가능 (`FAILED`/`CANCELED`만 슬롯 해제)
 - 상세 정책: `docs/payment-cancel.md`
 

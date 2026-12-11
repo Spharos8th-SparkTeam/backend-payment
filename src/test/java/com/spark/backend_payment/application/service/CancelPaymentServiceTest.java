@@ -9,12 +9,17 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.spark.backend_payment.application.StripeCheckoutIdempotencyKeys;
 import com.spark.backend_payment.application.port.in.CancelPaymentResult;
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
+import com.spark.backend_payment.application.port.out.CheckoutSessionCreationRejectedException;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CheckoutSessionResult;
+import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CreateCheckoutSessionCommand;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
+import com.spark.backend_payment.config.StripeProperties;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.model.CurrencyCode;
 import com.spark.backend_payment.domain.model.Money;
@@ -25,7 +30,9 @@ import com.spark.backend_payment.domain.model.PaymentProvider;
 import com.spark.backend_payment.domain.model.PaymentStatus;
 import com.spark.backend_payment.domain.model.PaymentStatusChange;
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -50,7 +57,10 @@ class CancelPaymentServiceTest {
 	private static final UUID OTHER_BUYER = UUID.fromString("99999999-9999-9999-9999-999999999999");
 	private static final UUID PRODUCT = UUID.fromString("33333333-3333-3333-3333-333333333333");
 	private static final String SESSION_ID = "cs_test_1";
+	private static final Instant TERMS_AGREED_AT = Instant.parse("2026-01-01T00:00:00Z");
+	private static final Instant NOW = Instant.parse("2026-01-01T01:00:00Z");
 	private static final Instant CANCELED_AT = Instant.parse("2026-01-01T01:00:00Z");
+	private static final String ENVIRONMENT = "local";
 
 	@Mock
 	private PaymentRepositoryPort paymentRepositoryPort;
@@ -59,13 +69,18 @@ class CancelPaymentServiceTest {
 	private StripeCheckoutPort stripeCheckoutPort;
 
 	@Mock
+	private StripeProperties stripeProperties;
+
+	@Mock
 	private TransactionTemplate transactionTemplate;
 
 	private CancelPaymentService service;
 
 	@BeforeEach
 	void setUp() {
-		service = new CancelPaymentService(paymentRepositoryPort, stripeCheckoutPort, transactionTemplate);
+		Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+		service = new CancelPaymentService(
+				paymentRepositoryPort, stripeCheckoutPort, stripeProperties, transactionTemplate, clock);
 		lenient()
 				.doAnswer(invocation -> {
 					Consumer<TransactionStatus> callback = invocation.getArgument(0);
@@ -74,13 +89,16 @@ class CancelPaymentServiceTest {
 				})
 				.when(transactionTemplate)
 				.executeWithoutResult(any());
+		lenient().when(stripeProperties.getEnvironment()).thenReturn(ENVIRONMENT);
 	}
 
 	@Test
-	@DisplayName("READY + Session 미연결은 CHECKOUT_SESSION_UNAVAILABLE로 거절한다")
-	void rejectsReadyWithoutSession() {
+	@DisplayName("Session 없는 READY에서 생성 진행 중이면 CHECKOUT_SESSION_UNAVAILABLE이고 DB를 유지한다")
+	void rejectsReadyWithoutSessionWhenCreationInProgress() {
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
 				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationInProgressException("in progress"));
 
 		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
 				.isInstanceOf(BusinessException.class)
@@ -89,6 +107,159 @@ class CancelPaymentServiceTest {
 
 		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
 		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Session 미생성이 확실하면 Session 없이 USER 출처로 CANCELED한다")
+	void cancelsWhenSessionCreationDefinitelyRejected() {
+		Payment ready = readyWithoutSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(ready), Optional.of(canceledCopy(ready)));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException("card_error", "거절"));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		ArgumentCaptor<PaymentStatusChange> changeCaptor = ArgumentCaptor.forClass(PaymentStatusChange.class);
+		verify(paymentRepositoryPort).update(any(), changeCaptor.capture());
+		assertThat(changeCaptor.getValue().changeSource()).isEqualTo(PaymentChangeSource.USER);
+		assertThat(changeCaptor.getValue().reason()).isEqualTo(CancelPaymentService.USER_CANCEL_REASON);
+	}
+
+	@Test
+	@DisplayName("Stripe Session 생성 성공 후 DB 미저장이면 멱등 키로 복구해 open Session을 Expire 후 취소한다")
+	void recoversOpenSessionCreatedButNotAttachedThenCancels() {
+		Payment ready = readyWithoutSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(ready), Optional.of(canceledCopy(ready)));
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenReturn(openSession());
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(openSession()));
+		when(stripeCheckoutPort.expireCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		ArgumentCaptor<CreateCheckoutSessionCommand> commandCaptor =
+				ArgumentCaptor.forClass(CreateCheckoutSessionCommand.class);
+		verify(stripeCheckoutPort).createCheckoutSession(commandCaptor.capture());
+		assertThat(commandCaptor.getValue().stripeIdempotencyKey())
+				.isEqualTo(StripeCheckoutIdempotencyKeys.forCheckoutSession(PAYMENT_UUID));
+		assertThat(commandCaptor.getValue().environment()).isEqualTo(ENVIRONMENT);
+		verify(stripeCheckoutPort).expireCheckoutSession(SESSION_ID);
+		verify(paymentRepositoryPort).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("복구된 Session이 expired면 Expire 없이 CANCELED한다")
+	void cancelsWhenRecoveredSessionAlreadyExpired() {
+		Payment ready = readyWithoutSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(ready), Optional.of(canceledCopy(ready)));
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenReturn(expiredSession());
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("복구된 Session이 complete면 INVALID_PAYMENT_STATE로 거절한다")
+	void rejectsWhenRecoveredSessionComplete() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenReturn(completeSession());
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(completeSession()));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Session 미연결 복구 중 Stripe 네트워크 오류면 DB를 유지한다")
+	void keepsDbWhenSessionRecoveryNetworkFails() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new BusinessException(ErrorCode.BAD_GATEWAY));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Stripe 멱등 키 보존 기간이 지나면 Session을 재생성하지 않고 거절한다")
+	void rejectsReadyWithoutSessionAfterIdempotencyRetention() {
+		Instant staleAgreedAt = NOW.minus(CancelPaymentService.STRIPE_IDEMPOTENCY_RETENTION).minusSeconds(1);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession(staleAgreedAt)));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("미생성 확정 취소 커밋 전에 Session이 연결되면 거절하고 DB를 유지한다")
+	void rejectsNoSessionCancelWhenPeerAttachedSession() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(readyWithoutSession()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationRejectedException("card_error", "거절"));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("복구 취소 커밋 시 동일 Session이 이미 연결되어 있어도 CANCELED한다")
+	void cancelsRecoveredSessionWhenPeerAlreadyAttachedSameSession() {
+		Payment ready = readyWithoutSession();
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(ready), Optional.of(canceledCopy(processingWithSession())));
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenReturn(expiredSession());
+		when(stripeCheckoutPort.retrieveCheckoutSession(SESSION_ID))
+				.thenReturn(Optional.of(expiredSession()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenReturn(Optional.of(processingWithSession()));
+
+		CancelPaymentResult result = service.cancelPayment(PAYMENT_UUID, BUYER);
+
+		assertThat(result.status()).isEqualTo("CANCELED");
+		verify(paymentRepositoryPort).update(any(), any());
 	}
 
 	@Test
@@ -118,6 +289,7 @@ class CancelPaymentServiceTest {
 		assertThat(changeCaptor.getValue().currentStatus()).isEqualTo(PaymentStatus.CANCELED);
 		assertThat(changeCaptor.getValue().changeSource()).isEqualTo(PaymentChangeSource.USER);
 		assertThat(changeCaptor.getValue().reason()).isEqualTo(CancelPaymentService.USER_CANCEL_REASON);
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
 	}
 
 	@Test
@@ -342,6 +514,18 @@ class CancelPaymentServiceTest {
 		assertThat(canceled.blocksNewAttempt()).isFalse();
 	}
 
+	@Test
+	@DisplayName("termsAgreedAt이 멱등 키 보존 기간 안이면 복구 허용으로 판정한다")
+	void retentionHelperAllowsWithinWindow() {
+		assertThat(CancelPaymentService.isWithinStripeIdempotencyRetention(TERMS_AGREED_AT, NOW)).isTrue();
+		assertThat(CancelPaymentService.isWithinStripeIdempotencyRetention(
+						NOW.minus(CancelPaymentService.STRIPE_IDEMPOTENCY_RETENTION), NOW))
+				.isTrue();
+		assertThat(CancelPaymentService.isWithinStripeIdempotencyRetention(
+						NOW.minus(CancelPaymentService.STRIPE_IDEMPOTENCY_RETENTION).minusSeconds(1), NOW))
+				.isFalse();
+	}
+
 	private static CheckoutSessionResult openSession() {
 		return new CheckoutSessionResult(SESSION_ID, "https://checkout.stripe.com/c/pay/cs_test_1", "open", null);
 	}
@@ -355,6 +539,10 @@ class CancelPaymentServiceTest {
 	}
 
 	private static Payment readyWithoutSession() {
+		return readyWithoutSession(TERMS_AGREED_AT);
+	}
+
+	private static Payment readyWithoutSession(Instant termsAgreedAt) {
 		return Payment.create(
 						PAYMENT_UUID,
 						TRADE,
@@ -366,7 +554,7 @@ class CancelPaymentServiceTest {
 						"Nike Dunk Low",
 						"PAYMENT",
 						"2026-01",
-						Instant.parse("2026-01-01T00:00:00Z"),
+						termsAgreedAt,
 						"idem-cancel-1",
 						PaymentChangeSource.USER)
 				.payment();
@@ -415,7 +603,7 @@ class CancelPaymentServiceTest {
 				"Nike Dunk Low",
 				"PAYMENT",
 				"2026-01",
-				Instant.parse("2026-01-01T00:00:00Z"),
+				TERMS_AGREED_AT,
 				"idem-cancel-1",
 				PaymentStatus.CANCELED,
 				SESSION_ID,
@@ -448,7 +636,7 @@ class CancelPaymentServiceTest {
 				"Nike Dunk Low",
 				"PAYMENT",
 				"2026-01",
-				Instant.parse("2026-01-01T00:00:00Z"),
+				TERMS_AGREED_AT,
 				"idem-cancel-1",
 				status,
 				SESSION_ID,

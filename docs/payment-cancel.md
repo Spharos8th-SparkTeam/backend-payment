@@ -16,11 +16,29 @@ Issue: [#19](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/19)
 |---|---|
 | READY + Session 연결됨 | Expire 가능 시 `CANCELED` |
 | PROCESSING | Expire 가능 시 `CANCELED` |
-| READY + Session 미연결 | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`) — 생성 중일 수 있음 |
+| READY + Session 미연결 | 아래 **Session 미연결 READY** 정책 |
 | CANCELED | 멱등 성공 |
 | SUCCEEDED / FAILED / REFUNDED | 거절 (`INVALID_PAYMENT_STATE`) |
 
-## Stripe Session
+## Session 미연결 READY
+
+Session이 없다는 이유만으로 바로 `CANCELED`하지 않는다. Stripe에서 Session 생성에 성공했으나 DB 저장에 실패했을 수 있다.
+
+결제 생성과 동일한 Stripe 멱등 키(`checkout-session:{paymentUuid}`)로 복구를 시도한다. 결제 `termsAgreedAt` 기준 **24시간(Stripe 멱등 키 최소 보존)** 이내일 때만 복구를 호출한다. 경과 후에는 키 만료로 새 Session이 생길 수 있어 재생성·임의 취소를 하지 않고 `CHECKOUT_SESSION_UNAVAILABLE`로 거절한다.
+
+| 상황 | 처리 |
+|---|---|
+| Session 생성 진행 중 (`idempotency_key_in_use`) | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`) — 재시도 |
+| Session 미생성 확정 (Stripe 확정 거절) | DB `CANCELED` (Session expire 없음) |
+| 복구된 Session이 `open` | Expire 성공 후 `CANCELED` |
+| 복구된 Session이 `expired` | DB `CANCELED` |
+| 복구된 Session이 `complete` | 거절 (`INVALID_PAYMENT_STATE`) — 승인 Webhook 대기 |
+| Stripe 연결/결과 불확실 | DB 유지 (`BAD_GATEWAY` 등) |
+| 멱등 키 보존 기간 경과 | 거절 (`CHECKOUT_SESSION_UNAVAILABLE`) — 재생성하지 않음 |
+
+복구 Session을 expire한 뒤 커밋할 때, 생성 경로가 아직 Session을 attach하지 않았어도(DB `provider_session_id` null) 취소할 수 있다. 커밋 직전에 다른 Session ID가 연결되어 있으면 거절하고 재시도한다. 미생성 확정 경로에서 커밋 전 Session이 연결되면 거절하고 Session 경로로 재시도한다.
+
+## Stripe Session (이미 연결된 경우)
 
 | Session | 처리 |
 |---|---|
@@ -43,16 +61,12 @@ Issue: [#19](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/19)
 
 ## 트랜잭션
 
-1. Stripe retrieve / expire는 DB 트랜잭션 밖
+1. Stripe retrieve / expire / (미연결 시) idempotent create는 DB 트랜잭션 밖
 2. 짧은 TX: `ForUpdate` → 상태 재검증 → `cancel` → CAS `update` + status log
 3. Stripe 결과가 불확실하면 DB를 `CANCELED`로 바꾸지 않는다
-
-## READY Session 미연결
-
-Session 생성 중 READY는 취소 API로 닫지 않는다. 동일 `Idempotency-Key`로 결제 생성을 재시도하면 기존 생성 복구 정책이 Session을 연결하거나 확정 실패 시 `FAILED`로 슬롯을 해제한다.
-
-클라이언트가 생성 직후 프로세스를 버리고 취소만 반복하면 READY가 남을 수 있다. 이 경우 다른 멱등 키의 신규 결제는 `ACTIVE_PAYMENT_EXISTS`로 막힌다. 배치/관리자 강제 취소는 이번 범위에서 추가하지 않는다.
 
 ## 제외
 
 환불 API, Outbox, DB 스키마 변경, 구매 서비스 결과 전달.
+
+멱등 키 보존 기간이 지난 Session 미연결 READY의 관리자/배치 강제 해제, Stripe Search 기반 orphan Session 조회는 후속이다.
