@@ -23,9 +23,7 @@ public class StripeWebhookController {
 		this.handleStripeWebhookUseCase = handleStripeWebhookUseCase;
 	}
 
-	@Operation(
-			summary = "Stripe 웹훅 수신",
-			description = "Stripe-Signature로 서명 검증 후 결제 결과를 반영한다. 사용자 Access Token이 필요 없다.")
+	@Operation(summary = "Stripe 웹훅 수신", description = "Stripe-Signature로 서명 검증 후 결제 결과를 반영한다. 사용자 Access Token이 필요 없다.")
 	@PostMapping("/stripe")
 	public ResponseEntity<Void> handleStripeWebhook(
 			@RequestHeader(STRIPE_SIGNATURE_HEADER) String stripeSignature,

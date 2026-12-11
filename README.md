@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소까지 구현된 상태다. 구매 서비스 결과 전달, 환불, Outbox는 후속이다.
+현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불까지 구현된 상태다. 구매 서비스 결과 전달·구매 상태 검증 연동, Outbox는 후속이다. 구매 상태 검증 전까지 운영 환경에 환불 API를 공개하지 않는다.
 
 ## 주요 기능
 
@@ -14,6 +14,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - 결제 요청 API (`POST /api/v1/payments`, Checkout Session → `checkoutUrl`)
 - 결제 상세 조회 API (`GET /api/v1/payments/{paymentUuid}`)
 - 결제 취소 API (`POST /api/v1/payments/{paymentUuid}/cancel`)
+- 결제 환불 API (`POST /api/v1/payments/{paymentUuid}/refund`, 전액 환불)
 - Stripe 웹훅 API (`POST /api/v1/payments/webhooks/stripe`, Gateway 사용자 인증 예외 경로)
 - 구매 서비스 거래 조회 (OpenFeign)
 - 도메인 예외 → HTTP 응답 매핑
@@ -220,6 +221,23 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - 취소 완료 후 동일 거래는 신규 결제 요청 가능 (`FAILED`/`CANCELED`만 슬롯 해제)
 - 상세 정책: `docs/payment-cancel.md`
 
+## 결제 환불
+
+- Method / Path: `POST /api/v1/payments/{paymentUuid}/refund`
+- Header: `X-Member-UUID`, `Idempotency-Key` (필수)
+- Body: `{ "reason": "..." }` (필수). 금액은 Body에 없고 서버가 결제 전액으로 결정
+- 권한: 결제 구매자 본인만. 불일치 시 HTTP 403 (`PAYMENT_ACCESS_DENIED`)
+- 성공: HTTP 200, `ApiResponse` + `{ paymentUuid, refundUuid, paymentStatus, refundStatus, amount, currencyCode, completedAt }`
+- Stripe `pending`/`requires_action` → `refundStatus=PROCESSING`, Payment는 `SUCCEEDED` 유지
+- Stripe `succeeded` 확정 시에만 Payment `REFUNDED` (환불·결제·상태 이력 동일 TX)
+- 사용자 reason과 Stripe reason(`requested_by_customer`) 분리
+- PaymentIntent ID 우선, 없으면 Charge ID. metadata에 `paymentUuid`/`refundUuid`/`environment`
+- 멱등: 동일 키 재요청은 기존 결과 반환. 다른 내용이면 409 (`IDEMPOTENCY_KEY_CONFLICT`)
+- 활성 환불(READY/PROCESSING/SUCCEEDED)이 있으면 다른 키 신규 거절. `FAILED` 확정 후만 재시도
+- READY 재생성은 환불 생성 시각 기준 Stripe 멱등 키 24시간 이내만. 경과 시 재요청하지 않음
+- Webhook: `refund.created` / `refund.updated` / `refund.failed` (`charge.refunded` 제외)
+- 상세 정책: `docs/payment-refund.md`
+
 ## 영속성 테스트
 
 1. `payment_test`에 공식 SQL을 적용한다.
@@ -262,6 +280,15 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 ./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
 ./gradlew test --tests com.spark.backend_payment.adaptor.out.pg.StripeCheckoutAdapterTest
 ./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.PaymentPersistenceAdapterTest
+```
+
+## 결제 환불 테스트
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.RefundPaymentServiceTest
+./gradlew test --tests com.spark.backend_payment.application.service.HandleStripeWebhookServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
+./gradlew test --tests com.spark.backend_payment.domain.model.PaymentRefundTest
 ```
 
 ## 검증

@@ -42,9 +42,18 @@ Gateway 인증 예외가 배포되지 않은 환경에서는 Stripe → Gateway 
 | `checkout.session.expired` | READY/PROCESSING만 `CANCELED`. SUCCEEDED 역전 없음 |
 | `payment_intent.succeeded` | 상태 변경 없음 (중복 승인 방지) |
 | `payment_intent.payment_failed` | 상태 변경 없음 (카드 재시도 가능) |
+| `refund.created` / `refund.updated` / `refund.failed` | 환불 상태 반영. `succeeded` 확정 시에만 Payment `REFUNDED`. 상세는 `docs/payment-refund.md` |
+| `charge.refunded` | **미처리** (이번 구현 제외, 수신 시 unsupported로 PROCESSED) |
 | 그 외 | 상태 변경 없이 PROCESSED |
 
 Checkout Session 생성 시 결제 수단은 **CARD만** 허용한다.
+
+### 환불 웹훅
+
+- Refund metadata의 `paymentUuid` / `refundUuid` / `environment`로 환경 구분 및 조기 도착 매핑
+- `provider_refund_id` 우선, 없으면 metadata `refundUuid`로 `payment_refund` 연결
+- 금액·통화·PaymentIntent/Charge 정합성 검증. 종료 상태 역전 금지
+- 환불 API 응답과 Webhook 동시성은 ForUpdate + CAS로 제어
 
 ### 승인 멱등 (SUCCEEDED / REFUNDED)
 
@@ -54,7 +63,7 @@ Checkout Session 생성 시 결제 수단은 **CARD만** 허용한다.
 
 ## 환경 구분
 
-Checkout Session / PaymentIntent metadata에 `environment`를 넣는다.
+Checkout Session / PaymentIntent / Refund metadata에 `environment`를 넣는다.
 
 | 설정 | 예 |
 |---|---|

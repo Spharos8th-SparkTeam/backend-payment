@@ -36,6 +36,7 @@ class StripeWebhookVerificationAdaptorTest {
 		assertThat(event.eventId()).isEqualTo("evt_ok");
 		assertThat(event.eventType()).isEqualTo("payment_intent.succeeded");
 		assertThat(event.checkoutSession()).isEmpty();
+		assertThat(event.refund()).isEmpty();
 	}
 
 	@Test

@@ -24,6 +24,7 @@ public class PaymentRefund {
 	private String providerRefundId;
 	private String failureReason;
 	private Instant completedAt;
+	private Instant createdAt;
 
 	private PaymentRefund(
 			UUID refundUuid, UUID paymentUuid, Money amount, String reason, String idempotencyKey) {
@@ -61,7 +62,8 @@ public class PaymentRefund {
 			RefundStatus status,
 			String providerRefundId,
 			String failureReason,
-			Instant completedAt) {
+			Instant completedAt,
+			Instant createdAt) {
 		Payment.requireNonNull(refundUuid, "환불 식별자");
 		Payment.requireNonNull(paymentUuid, "결제 식별자");
 		Payment.requireNonNull(amount, "환불 금액");
@@ -80,6 +82,7 @@ public class PaymentRefund {
 		refund.providerRefundId = providerRefundId;
 		refund.failureReason = failureReason;
 		refund.completedAt = completedAt;
+		refund.createdAt = createdAt;
 		return refund;
 	}
 
@@ -189,5 +192,10 @@ public class PaymentRefund {
 
 	public Instant getCompletedAt() {
 		return completedAt;
+	}
+
+	/** DB 생성 시각. 신규 request() 직후·미영속 객체는 null일 수 있다. */
+	public Instant getCreatedAt() {
+		return createdAt;
 	}
 }
