@@ -39,11 +39,15 @@ Success/Cancel URL 도달만으로 성공·취소를 확정하지 않는다. 웹
 - 새 멱등 키로 요청하면 만료 슬롯 해제 후 재결제가 가능하다.
 - `complete`·조회 실패·타임아웃·Session 미연결은 임의 취소하지 않는다.
 
+### 사용자 결제 취소
+
+`POST /api/v1/payments/{paymentUuid}/cancel`로 Session이 연결된 승인 전 결제를 취소한다.
+`open` Session은 Expire하고, `expired`는 DB만 `CANCELED`로 맞춘다. 상세는 `docs/payment-cancel.md`.
+
 ### 아직 해결되지 않는 문제 (후속)
 
-거래 취소 후에도 **이미 발급된 Checkout URL**로 Stripe에서 결제할 수 있다.
-이번 PR은 API로 URL을 재발급하지 않도록 거래 재검증을 추가했지만, Hosted Checkout URL 강제 만료는
-구매 취소 ↔ 결제 Session expire 연동·웹훅 후속에서 처리한다.
+구매 서비스 거래 취소와 결제 Session Expire의 **서비스 간 자동 연동**은 후속이다.
+사용자가 결제 취소 API를 호출하면 Hosted Checkout URL은 Expire로 닫힌다.
 
 ## API 예시
 
@@ -123,7 +127,7 @@ Response `data`:
 
 1. 결제 요청 API 호출 → `checkoutUrl`로 이동
 2. Success: `paymentUuid` 쿼리로 상세 조회 API 호출해 상태 확인
-3. Cancel: 동일하게 상세 조회로 확인 (자동 CANCELED 아님)
+3. Cancel URL 도달만으로 자동 CANCELED 되지 않는다. 취소를 확정하려면 `POST /api/v1/payments/{paymentUuid}/cancel` 호출
 4. Session 만료 후 재결제: **새 Idempotency-Key** 사용
 
 ## Swagger Sandbox 테스트
@@ -143,7 +147,7 @@ Response `data`:
 
 ## 후속 작업
 
-- 거래 취소 시 Stripe Session 강제 expire 연동
-- 취소·환불
+- 구매 서비스 거래 취소 ↔ 결제 Session Expire 자동 연동
+- 환불
 - Outbox / 구매 서비스 결과 전달
 - 약관 회원 API 재검증

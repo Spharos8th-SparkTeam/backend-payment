@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료 처리까지 구현된 상태다. 구매 서비스 결과 전달, 취소/환불, Outbox는 후속이다.
+현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소까지 구현된 상태다. 구매 서비스 결과 전달, 환불, Outbox는 후속이다.
 
 ## 주요 기능
 
@@ -13,6 +13,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - 결제·환불 Outbound Port / MySQL Adapter (상태 CAS, 멱등 키 충돌 변환)
 - 결제 요청 API (`POST /api/v1/payments`, Checkout Session → `checkoutUrl`)
 - 결제 상세 조회 API (`GET /api/v1/payments/{paymentUuid}`)
+- 결제 취소 API (`POST /api/v1/payments/{paymentUuid}/cancel`)
 - Stripe 웹훅 API (`POST /api/v1/payments/webhooks/stripe`, Gateway 사용자 인증 예외 경로)
 - 구매 서비스 거래 조회 (OpenFeign)
 - 도메인 예외 → HTTP 응답 매핑
@@ -204,6 +205,21 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - `refundedAt`: 성공 환불(`payment_refund.status=SUCCEEDED`)의 `completedAt`
 - Gateway 경유 호출을 권장한다. 서비스 직접 호출 시에는 유효한 내부 토큰이 필요하다.
 
+## 결제 취소
+
+- Method / Path: `POST /api/v1/payments/{paymentUuid}/cancel`
+- Header: `X-Member-UUID` (Gateway 인증). Request Body 없음
+- 권한: 결제 구매자 본인만. 불일치 시 HTTP 403 (`PAYMENT_ACCESS_DENIED`)
+- 성공: HTTP 200, `ApiResponse` + `{ paymentUuid, status, canceledAt }`
+- 멱등: 이미 `CANCELED`면 기존 `canceledAt` 유지하고 200 반환 (이력 추가 없음)
+- 허용 상태: `READY`/`PROCESSING`. `SUCCEEDED`/`FAILED`/`REFUNDED`는 409 (`INVALID_PAYMENT_STATE`)
+- Session `open` → Stripe Expire 후 DB `CANCELED` (`change_source=USER`, 사유 `"사용자 결제 취소"`)
+- Session `expired` → Expire 생략 후 DB 취소. `complete` → 취소 거부(409)
+- Session 미연결 READY → 생성과 동일 Stripe 멱등 키로 복구. 진행 중/복구 거절(인증·권한·검증)/불확실/멱등 키 24h 경과 시 409(DB 유지). 복구 Session expire 후 Session ID와 함께 `CANCELED`
+- Stripe 조회/Expire/복구 결과가 불확실하면 DB를 `CANCELED`로 바꾸지 않음 (502 `BAD_GATEWAY` 등)
+- 취소 완료 후 동일 거래는 신규 결제 요청 가능 (`FAILED`/`CANCELED`만 슬롯 해제)
+- 상세 정책: `docs/payment-cancel.md`
+
 ## 영속성 테스트
 
 1. `payment_test`에 공식 SQL을 적용한다.
@@ -238,6 +254,15 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 ```
 
 로컬 E2E·Gateway 인증 예외·Dashboard Endpoint·Secret·재수신 정책은 `docs/stripe-webhook.md`를 참고한다.
+
+## 결제 취소 테스트
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.CancelPaymentServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.pg.StripeCheckoutAdapterTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.PaymentPersistenceAdapterTest
+```
 
 ## 검증
 

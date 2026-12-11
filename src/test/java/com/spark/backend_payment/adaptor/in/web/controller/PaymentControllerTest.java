@@ -14,6 +14,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.spark.backend_payment.adaptor.in.web.auth.LoginMember;
 import com.spark.backend_payment.adaptor.in.web.exception.PaymentDomainExceptionHandler;
+import com.spark.backend_payment.application.port.in.CancelPaymentResult;
+import com.spark.backend_payment.application.port.in.CancelPaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
@@ -69,6 +71,9 @@ class PaymentControllerTest {
 	private CreatePaymentUseCase createPaymentUseCase;
 
 	@Mock
+	private CancelPaymentUseCase cancelPaymentUseCase;
+
+	@Mock
 	private LoginMember loginMember;
 
 	private MockMvc mockMvc;
@@ -78,7 +83,8 @@ class PaymentControllerTest {
 		LocalValidatorFactoryBean validator = new LocalValidatorFactoryBean();
 		validator.afterPropertiesSet();
 		mockMvc = MockMvcBuilders.standaloneSetup(
-						new PaymentController(getPaymentDetailUseCase, createPaymentUseCase, loginMember))
+						new PaymentController(
+								getPaymentDetailUseCase, createPaymentUseCase, cancelPaymentUseCase, loginMember))
 				.setControllerAdvice(new GlobalExceptionHandler(), new PaymentDomainExceptionHandler())
 				.setValidator(validator)
 				.setMessageConverters(new JacksonJsonHttpMessageConverter())
@@ -298,6 +304,39 @@ class PaymentControllerTest {
 						.content(CREATE_PAYMENT_BODY))
 				.andExpect(status().isConflict())
 				.andExpect(jsonPath("$.code").value(ErrorCode.ACTIVE_PAYMENT_EXISTS.getCode()));
+	}
+
+	@Test
+	@DisplayName("결제 취소 성공 시 200과 CancelPaymentResponse를 반환한다")
+	void cancelsPaymentAndReturnsOk() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(cancelPaymentUseCase.cancelPayment(PAYMENT_UUID, MEMBER_UUID))
+				.thenReturn(new CancelPaymentResult(
+						PAYMENT_UUID, "CANCELED", Instant.parse("2026-01-01T01:00:00Z")));
+
+		mockMvc.perform(post("/api/v1/payments/{paymentUuid}/cancel", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.success").value(true))
+				.andExpect(jsonPath("$.timestamp").value(matchesPattern(TIMESTAMP_PATTERN)))
+				.andExpect(jsonPath("$.data.paymentUuid").value(PAYMENT_UUID.toString()))
+				.andExpect(jsonPath("$.data.status").value("CANCELED"))
+				.andExpect(jsonPath("$.data.canceledAt").exists());
+
+		verify(cancelPaymentUseCase).cancelPayment(PAYMENT_UUID, MEMBER_UUID);
+	}
+
+	@Test
+	@DisplayName("결제 취소 접근 거부는 PAYMENT_ACCESS_DENIED를 반환한다")
+	void cancelAccessDeniedReturnsForbidden() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(cancelPaymentUseCase.cancelPayment(PAYMENT_UUID, MEMBER_UUID))
+				.thenThrow(new PaymentAccessDeniedException("denied"));
+
+		mockMvc.perform(post("/api/v1/payments/{paymentUuid}/cancel", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isForbidden())
+				.andExpect(jsonPath("$.code").value(ErrorCode.PAYMENT_ACCESS_DENIED.getCode()));
 	}
 
 	@Test

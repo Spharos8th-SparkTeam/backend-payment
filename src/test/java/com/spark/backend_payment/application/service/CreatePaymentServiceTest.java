@@ -9,6 +9,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.spark.backend_payment.application.StripeCheckoutIdempotencyKeys;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
 import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
@@ -143,7 +144,7 @@ class CreatePaymentServiceTest {
 		verify(stripeCheckoutPort).createCheckoutSession(captor.capture());
 		assertThat(captor.getValue().amount().toMinorUnits()).isEqualTo(12500L);
 		assertThat(captor.getValue().stripeIdempotencyKey())
-				.startsWith("checkout-session:");
+				.isEqualTo(StripeCheckoutIdempotencyKeys.forCheckoutSession(captor.getValue().paymentUuid()));
 		assertThat(captor.getValue().environment()).isEqualTo("local");
 	}
 

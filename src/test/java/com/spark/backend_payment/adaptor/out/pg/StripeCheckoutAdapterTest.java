@@ -154,4 +154,32 @@ class StripeCheckoutAdapterTest {
 		when(inUse.getMessage()).thenReturn("There is currently another in-progress request");
 		assertThat(StripeCheckoutAdapter.isDefinitiveSessionCreationRejection(inUse)).isFalse();
 	}
+
+	@Test
+	@DisplayName("Expire 연결실패·429·5xx는 BAD_GATEWAY, 이미 종료/부재는 재조회(null)다")
+	void classifiesExpireFailures() {
+		assertThat(StripeCheckoutAdapter.classifyExpireFailure(mock(ApiConnectionException.class)))
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		RateLimitException rateLimit = mock(RateLimitException.class);
+		when(rateLimit.getStatusCode()).thenReturn(429);
+		assertThat(StripeCheckoutAdapter.classifyExpireFailure(rateLimit)).isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		StripeException serverError = mock(StripeException.class);
+		when(serverError.getStatusCode()).thenReturn(503);
+		assertThat(StripeCheckoutAdapter.classifyExpireFailure(serverError)).isEqualTo(ErrorCode.BAD_GATEWAY);
+
+		assertThat(StripeCheckoutAdapter.classifyExpireFailure(mock(AuthenticationException.class)))
+				.isEqualTo(ErrorCode.INTERNAL_SERVER_ERROR);
+
+		InvalidRequestException missing = mock(InvalidRequestException.class);
+		when(missing.getStatusCode()).thenReturn(404);
+		when(missing.getCode()).thenReturn("resource_missing");
+		assertThat(StripeCheckoutAdapter.classifyExpireFailure(missing)).isNull();
+
+		InvalidRequestException alreadyComplete = mock(InvalidRequestException.class);
+		when(alreadyComplete.getStatusCode()).thenReturn(400);
+		when(alreadyComplete.getCode()).thenReturn("session_expired");
+		assertThat(StripeCheckoutAdapter.classifyExpireFailure(alreadyComplete)).isNull();
+	}
 }

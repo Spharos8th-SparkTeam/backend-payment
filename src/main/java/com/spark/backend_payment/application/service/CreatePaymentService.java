@@ -1,5 +1,6 @@
 package com.spark.backend_payment.application.service;
 
+import com.spark.backend_payment.application.StripeCheckoutIdempotencyKeys;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.out.CheckoutSessionCreationInProgressException;
@@ -243,7 +244,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 							payment.getTradeUuid(),
 							payment.getProductNameSnapshot(),
 							payment.getAmount(),
-							stripeIdempotencyKey(payment.getPaymentUuid()),
+							StripeCheckoutIdempotencyKeys.forCheckoutSession(payment.getPaymentUuid()),
 							stripeProperties.getEnvironment()));
 		} catch (CheckoutSessionCreationInProgressException inProgress) {
 			return waitForPeerAttachedSession(payment.getPaymentUuid());
@@ -502,10 +503,6 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		if (amount.getAmount().compareTo(STRIPE_MIN_USD) < 0) {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_REQUEST);
 		}
-	}
-
-	private static String stripeIdempotencyKey(UUID paymentUuid) {
-		return "checkout-session:" + paymentUuid;
 	}
 
 	private static CreatePaymentResult toResult(Payment payment, String checkoutUrl, boolean reused) {

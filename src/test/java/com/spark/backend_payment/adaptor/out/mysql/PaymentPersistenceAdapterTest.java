@@ -397,6 +397,112 @@ class PaymentPersistenceAdapterTest {
 		assertThat(paymentWebhookJpaRepository.findById(eventId)).isPresent();
 	}
 
+	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	@DisplayName("오래된 PROCESSING 취소는 확정된 SUCCEEDED를 CANCELED로 덮어쓰지 못한다")
+	void rejectsStaleCancelOverwriteAfterSucceeded() {
+		String idempotencyKey = "idem-cas-cancel-" + UUID.randomUUID();
+		Payment.Creation creation = createPayment(idempotencyKey);
+		try {
+			paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
+
+			Payment processingPayment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange processingChange = processingPayment
+					.attachCheckoutSession("cs_cas_" + UUID.randomUUID(), PaymentChangeSource.SYSTEM)
+					.orElseThrow();
+			paymentPersistenceAdapter.update(processingPayment, processingChange);
+
+			Payment staleProcessing = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+
+			Payment winner = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			winner.attachProviderIntentId("pi_cas_cancel_" + UUID.randomUUID());
+			PaymentStatusChange succeededChange = winner
+					.succeed(
+							"ch_cas_cancel_" + UUID.randomUUID(),
+							winner.getAmount().getAmount(),
+							"USD",
+							PaymentChangeSource.WEBHOOK,
+							Instant.parse("2026-01-01T01:00:00Z"))
+					.orElseThrow();
+			paymentPersistenceAdapter.update(winner, succeededChange);
+
+			PaymentStatusChange staleCancelChange = staleProcessing
+					.cancel("사용자 결제 취소", PaymentChangeSource.USER, Instant.parse("2026-01-01T02:00:00Z"))
+					.orElseThrow();
+
+			assertThatThrownBy(() -> paymentPersistenceAdapter.update(staleProcessing, staleCancelChange))
+					.isInstanceOf(ConcurrentPaymentUpdateException.class);
+
+			Payment reloaded = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			assertThat(reloaded.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+			assertThat(reloaded.getCanceledAt()).isNull();
+			assertThat(paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(
+							creation.payment().getPaymentUuid().toString()))
+					.extracting(log -> log.getCurrentStatus())
+					.containsExactly(PaymentStatus.READY, PaymentStatus.PROCESSING, PaymentStatus.SUCCEEDED)
+					.doesNotContain(PaymentStatus.CANCELED);
+		} finally {
+			cleanupCommittedPayment(creation.payment().getPaymentUuid());
+		}
+	}
+
+	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	@DisplayName("이미 CANCELED인 결제에 대한 중복 취소 CAS는 이력을 추가하지 않고 충돌한다")
+	void rejectsStaleDuplicateCancelAfterCanceled() {
+		String idempotencyKey = "idem-cas-cancel-dup-" + UUID.randomUUID();
+		Payment.Creation creation = createPayment(idempotencyKey);
+		try {
+			paymentPersistenceAdapter.insert(creation.payment(), creation.statusChange());
+
+			Payment processingPayment = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange processingChange = processingPayment
+					.attachCheckoutSession("cs_cas_dup_" + UUID.randomUUID(), PaymentChangeSource.SYSTEM)
+					.orElseThrow();
+			paymentPersistenceAdapter.update(processingPayment, processingChange);
+
+			Payment staleProcessing = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+
+			Payment winner = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			PaymentStatusChange cancelChange = winner
+					.cancel("Stripe Checkout Session expired", PaymentChangeSource.WEBHOOK, Instant.parse("2026-01-01T01:00:00Z"))
+					.orElseThrow();
+			paymentPersistenceAdapter.update(winner, cancelChange);
+
+			PaymentStatusChange staleUserCancel = staleProcessing
+					.cancel("사용자 결제 취소", PaymentChangeSource.USER, Instant.parse("2026-01-01T02:00:00Z"))
+					.orElseThrow();
+
+			assertThatThrownBy(() -> paymentPersistenceAdapter.update(staleProcessing, staleUserCancel))
+					.isInstanceOf(ConcurrentPaymentUpdateException.class);
+
+			assertThat(paymentStatusLogJpaRepository.findByPaymentUuidOrderByCreatedAtAsc(
+							creation.payment().getPaymentUuid().toString()))
+					.extracting(log -> log.getCurrentStatus())
+					.containsExactly(PaymentStatus.READY, PaymentStatus.PROCESSING, PaymentStatus.CANCELED);
+			Payment reloaded = paymentPersistenceAdapter
+					.findByPaymentUuid(creation.payment().getPaymentUuid())
+					.orElseThrow();
+			assertThat(reloaded.getCanceledAt()).isEqualTo(Instant.parse("2026-01-01T01:00:00Z"));
+		} finally {
+			cleanupCommittedPayment(creation.payment().getPaymentUuid());
+		}
+	}
+
 	private void cleanupCommittedPayment(UUID paymentUuid) {
 		String uuid = paymentUuid.toString();
 		paymentStatusLogJpaRepository

@@ -11,6 +11,15 @@ public interface StripeCheckoutPort {
 
 	Optional<CheckoutSessionResult> retrieveCheckoutSession(String sessionId);
 
+	/**
+	 * open Session을 expire한다.
+	 *
+	 * <p>성공 시 expire 이후 Session 스냅샷을 반환한다. 이미 종료되었거나 리소스가 없으면
+	 * empty를 반환하므로 호출측에서 재조회해 상태를 구분한다. 연결 실패·타임아웃 등 불확실한
+	 * 결과는 {@link com.spark.backend_payment.common.error.BusinessException}으로 던진다.
+	 */
+	Optional<CheckoutSessionResult> expireCheckoutSession(String sessionId);
+
 	Optional<PaymentIntentSnapshot> retrievePaymentIntent(String paymentIntentId);
 
 	record CreateCheckoutSessionCommand(

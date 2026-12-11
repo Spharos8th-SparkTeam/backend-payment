@@ -158,6 +158,38 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 	}
 
 	@Override
+	public Optional<CheckoutSessionResult> expireCheckoutSession(String sessionId) {
+		try {
+			Session session = stripeClient.v1().checkout().sessions().expire(sessionId);
+			return Optional.of(toResult(session));
+		} catch (StripeException exception) {
+			ErrorCode errorCode = classifyExpireFailure(exception);
+			if (errorCode == null) {
+				log.warn(
+						"Stripe Checkout Session Expire 거절(재조회 필요). type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+				return Optional.empty();
+			}
+			if (errorCode == ErrorCode.INTERNAL_SERVER_ERROR) {
+				log.error(
+						"Stripe Checkout Session Expire 인증/권한 실패. type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+			} else {
+				log.warn(
+						"Stripe Checkout Session Expire 실패(결과 불확실). type={}, status={}, code={}",
+						exception.getClass().getSimpleName(),
+						exception.getStatusCode(),
+						exception.getCode());
+			}
+			throw new BusinessException(errorCode);
+		}
+	}
+
+	@Override
 	public Optional<PaymentIntentSnapshot> retrievePaymentIntent(String paymentIntentId) {
 		try {
 			PaymentIntent intent = stripeClient.v1().paymentIntents().retrieve(paymentIntentId);
@@ -204,6 +236,35 @@ public class StripeCheckoutAdapter implements StripeCheckoutPort {
 		Integer statusCode = exception.getStatusCode();
 		if (statusCode != null && (statusCode == 429 || statusCode >= 500)) {
 			return ErrorCode.BAD_GATEWAY;
+		}
+		return ErrorCode.BAD_GATEWAY;
+	}
+
+	/**
+	 * Session Expire 실패 매핑. {@code null} 이면 호출측 재조회로 상태 구분(이미 expired/complete 등).
+	 * 연결 실패·429·5xx → BAD_GATEWAY, 인증/권한 → INTERNAL_SERVER_ERROR.
+	 */
+	static ErrorCode classifyExpireFailure(StripeException exception) {
+		if (exception instanceof ApiConnectionException) {
+			return ErrorCode.BAD_GATEWAY;
+		}
+		if (exception instanceof RateLimitException) {
+			return ErrorCode.BAD_GATEWAY;
+		}
+		if (exception instanceof AuthenticationException || exception instanceof PermissionException) {
+			return ErrorCode.INTERNAL_SERVER_ERROR;
+		}
+		if (isResourceMissing(exception)) {
+			return null;
+		}
+		Integer statusCode = exception.getStatusCode();
+		if (statusCode != null && (statusCode == 429 || statusCode >= 500)) {
+			return ErrorCode.BAD_GATEWAY;
+		}
+		// 이미 expired/complete 등 Stripe 거절 — 재조회로 구분한다.
+		if (exception instanceof InvalidRequestException
+				|| (statusCode != null && statusCode >= 400 && statusCode < 500)) {
+			return null;
 		}
 		return ErrorCode.BAD_GATEWAY;
 	}
