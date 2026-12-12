@@ -185,6 +185,7 @@ class GetPaymentDetailServiceTest {
 				RefundStatus.SUCCEEDED,
 				"re_1",
 				null,
-				completedAt);
+				completedAt,
+				null);
 	}
 }

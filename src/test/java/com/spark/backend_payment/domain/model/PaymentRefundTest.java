@@ -363,11 +363,33 @@ class PaymentRefundTest {
 	}
 
 	@Test
-	@DisplayName("SUCCEEDED 환불은 FAILED로 전이할 수 없다")
+	@DisplayName("SUCCEEDED 환불은 일반 fail로 FAILED 전이할 수 없다")
 	void cannotFailAfterSuccess() {
 		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
 
 		assertThatThrownBy(() -> refund.fail("사유"))
+				.isInstanceOf(InvalidRefundStateTransitionException.class);
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
+	}
+
+	@Test
+	@DisplayName("SUCCEEDED 환불은 사후 실패 복구로 FAILED가 되고 completedAt을 해제한다")
+	void failsAfterSucceededWithMatchingProviderId() {
+		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
+
+		refund.failAfterSucceeded("declined", PROVIDER_REFUND_ID);
+
+		assertThat(refund.getStatus()).isEqualTo(RefundStatus.FAILED);
+		assertThat(refund.getFailureReason()).isEqualTo("declined");
+		assertThat(refund.getCompletedAt()).isNull();
+	}
+
+	@Test
+	@DisplayName("사후 실패 복구는 다른 PG 환불 ID면 거절한다")
+	void rejectsFailAfterSucceededWithOtherProviderId() {
+		PaymentRefund refund = refundIn(RefundStatus.SUCCEEDED);
+
+		assertThatThrownBy(() -> refund.failAfterSucceeded("declined", "re_other"))
 				.isInstanceOf(InvalidRefundStateTransitionException.class);
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);
 	}

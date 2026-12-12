@@ -9,14 +9,18 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.spark.backend_payment.application.port.out.PaymentRefundRepositoryPort;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.application.port.out.PaymentWebhookRepositoryPort;
 import com.spark.backend_payment.application.port.out.PaymentWebhookRepositoryPort.ClaimResult;
 import com.spark.backend_payment.application.port.out.PaymentWebhookRepositoryPort.WebhookRecord;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.PaymentIntentSnapshot;
+import com.spark.backend_payment.application.port.out.StripeRefundPort;
+import com.spark.backend_payment.application.port.out.StripeRefundPort.RefundResult;
 import com.spark.backend_payment.application.port.out.StripeWebhookVerificationPort;
 import com.spark.backend_payment.application.port.out.StripeWebhookVerificationPort.CheckoutSessionEvent;
+import com.spark.backend_payment.application.port.out.StripeWebhookVerificationPort.RefundEvent;
 import com.spark.backend_payment.application.port.out.StripeWebhookVerificationPort.VerifiedStripeWebhookEvent;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
@@ -27,8 +31,10 @@ import com.spark.backend_payment.domain.model.Payment;
 import com.spark.backend_payment.domain.model.PaymentChangeSource;
 import com.spark.backend_payment.domain.model.PaymentMethod;
 import com.spark.backend_payment.domain.model.PaymentProvider;
+import com.spark.backend_payment.domain.model.PaymentRefund;
 import com.spark.backend_payment.domain.model.PaymentStatus;
 import com.spark.backend_payment.domain.model.PaymentWebhookStatus;
+import com.spark.backend_payment.domain.model.RefundStatus;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
@@ -55,6 +61,8 @@ class HandleStripeWebhookServiceTest {
 	private static final String INTENT_ID = "pi_test_1";
 	private static final String CHARGE_ID = "ch_test_1";
 	private static final String EVENT_ID = "evt_test_1";
+	private static final UUID REFUND = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+	private static final String PROVIDER_REFUND_ID = "re_test_1";
 
 	@Mock
 	private StripeWebhookVerificationPort verificationPort;
@@ -66,7 +74,13 @@ class HandleStripeWebhookServiceTest {
 	private PaymentRepositoryPort paymentRepositoryPort;
 
 	@Mock
+	private PaymentRefundRepositoryPort paymentRefundRepositoryPort;
+
+	@Mock
 	private StripeCheckoutPort stripeCheckoutPort;
+
+	@Mock
+	private StripeRefundPort stripeRefundPort;
 
 	@Mock
 	private TransactionTemplate transactionTemplate;
@@ -81,7 +95,9 @@ class HandleStripeWebhookServiceTest {
 				verificationPort,
 				webhookRepositoryPort,
 				paymentRepositoryPort,
+				paymentRefundRepositoryPort,
 				stripeCheckoutPort,
+				stripeRefundPort,
 				properties,
 				transactionTemplate);
 		org.mockito.Mockito.lenient()
@@ -281,7 +297,8 @@ class HandleStripeWebhookServiceTest {
 						PAYMENT.toString(),
 						PAYMENT.toString(),
 						TRADE.toString(),
-						"local")));
+						"local")),
+				Optional.empty());
 		when(verificationPort.verify("payload", "sig")).thenReturn(conflictingIntentEvent);
 		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "checkout.session.completed"))
 				.thenReturn(ClaimResult.CLAIMED);
@@ -436,7 +453,7 @@ class HandleStripeWebhookServiceTest {
 	void ignoresPaymentIntentSucceeded() {
 		when(verificationPort.verify("payload", "sig"))
 				.thenReturn(new VerifiedStripeWebhookEvent(
-						EVENT_ID, "payment_intent.succeeded", Optional.empty()));
+						EVENT_ID, "payment_intent.succeeded", Optional.empty(), Optional.empty()));
 		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "payment_intent.succeeded"))
 				.thenReturn(ClaimResult.CLAIMED);
 		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
@@ -453,7 +470,7 @@ class HandleStripeWebhookServiceTest {
 	void ignoresPaymentIntentFailed() {
 		when(verificationPort.verify("payload", "sig"))
 				.thenReturn(new VerifiedStripeWebhookEvent(
-						EVENT_ID, "payment_intent.payment_failed", Optional.empty()));
+						EVENT_ID, "payment_intent.payment_failed", Optional.empty(), Optional.empty()));
 		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "payment_intent.payment_failed"))
 				.thenReturn(ClaimResult.CLAIMED);
 		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
@@ -463,6 +480,190 @@ class HandleStripeWebhookServiceTest {
 
 		verify(paymentRepositoryPort, never()).update(any(), any());
 		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), isNull(), any());
+	}
+
+	@Test
+	@DisplayName("refund.updated succeeded 는 환불과 결제를 함께 반영한다")
+	void refundUpdatedSucceededMarksPaymentRefunded() {
+		PaymentRefund processing = processingRefund();
+		Payment succeeded = approvedPayment();
+		when(verificationPort.verify("payload", "sig")).thenReturn(refundEvent("succeeded"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(processing));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+		when(paymentRefundRepositoryPort.findByRefundUuidForUpdate(REFUND))
+				.thenReturn(Optional.of(processingRefund()));
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT)).thenReturn(Optional.of(succeeded));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT))
+				.thenReturn(Optional.of(copySucceeded(succeeded)));
+
+		service.handleWebhook("payload", "sig");
+
+		verify(paymentRefundRepositoryPort).update(any(PaymentRefund.class), eq(RefundStatus.PROCESSING));
+		verify(paymentRepositoryPort).update(any(Payment.class), any());
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
+	}
+
+	@Test
+	@DisplayName("refund.updated pending 은 PROCESSING 을 유지하고 결제 상태를 바꾸지 않는다")
+	void refundUpdatedPendingKeepsProcessing() {
+		when(verificationPort.verify("payload", "sig")).thenReturn(refundEvent("pending"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(processingRefund()));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+		when(paymentRefundRepositoryPort.findByRefundUuidForUpdate(REFUND))
+				.thenReturn(Optional.of(processingRefund()));
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT))
+				.thenReturn(Optional.of(approvedPayment()));
+
+		service.handleWebhook("payload", "sig");
+
+		verify(paymentRefundRepositoryPort, never()).update(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
+	}
+
+	@Test
+	@DisplayName("SUCCEEDED 환불에 Stripe가 여전히 succeeded면 오래된 실패 이벤트를 무시한다")
+	void staleFailureEventIgnoredWhenStripeStillSucceeded() {
+		when(verificationPort.verify("payload", "sig")).thenReturn(refundEvent("failed"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(succeededRefund()));
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT))
+				.thenReturn(Optional.of(approvedPayment()));
+		when(stripeRefundPort.retrieveRefund(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(stripeRefundResult("succeeded", null)));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+
+		service.handleWebhook("payload", "sig");
+
+		verify(paymentRefundRepositoryPort, never()).update(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
+	}
+
+	@Test
+	@DisplayName("SUCCEEDED 이후 Stripe 실제 실패면 환불 FAILED와 결제 SUCCEEDED로 복구한다")
+	void restoresPaymentWhenStripeConfirmsPostSuccessFailure() {
+		PaymentRefund succeeded = succeededRefund();
+		Payment refunded = copyRefunded(approvedPayment());
+		when(verificationPort.verify("payload", "sig")).thenReturn(refundEvent("failed"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(succeeded));
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT)).thenReturn(Optional.of(refunded));
+		when(stripeRefundPort.retrieveRefund(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(stripeRefundResult("failed", "declined")));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+		when(paymentRefundRepositoryPort.findByRefundUuidForUpdate(REFUND))
+				.thenReturn(Optional.of(succeededRefund()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT))
+				.thenReturn(Optional.of(copyRefunded(approvedPayment())));
+
+		service.handleWebhook("payload", "sig");
+
+		ArgumentCaptor<PaymentRefund> refundCaptor = ArgumentCaptor.forClass(PaymentRefund.class);
+		verify(paymentRefundRepositoryPort).update(refundCaptor.capture(), eq(RefundStatus.SUCCEEDED));
+		assertThat(refundCaptor.getValue().getStatus()).isEqualTo(RefundStatus.FAILED);
+		assertThat(refundCaptor.getValue().getCompletedAt()).isNull();
+		ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
+		verify(paymentRepositoryPort).update(paymentCaptor.capture(), any());
+		assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(paymentCaptor.getValue().getApprovedAt()).isNotNull();
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
+	}
+
+	@Test
+	@DisplayName("Stripe 재조회 실패 시 DB를 유지하고 웹훅을 재처리 가능하게 둔다")
+	void retrieveFailureKeepsDbAndMarksWebhookFailed() {
+		when(verificationPort.verify("payload", "sig")).thenReturn(refundEvent("failed"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(succeededRefund()));
+		when(stripeRefundPort.retrieveRefund(PROVIDER_REFUND_ID))
+				.thenThrow(new BusinessException(ErrorCode.BAD_GATEWAY));
+
+		assertThatThrownBy(() -> service.handleWebhook("payload", "sig"))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.BAD_GATEWAY);
+		verify(paymentRefundRepositoryPort, never()).update(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(webhookRepositoryPort).markFailed(eq(EVENT_ID), eq(PAYMENT), any(), any());
+		verify(webhookRepositoryPort, never()).markProcessed(any(), any(), any());
+	}
+
+	@Test
+	@DisplayName("이미 FAILED로 복구된 환불의 중복 실패 이벤트는 이력을 반복하지 않는다")
+	void duplicatePostSuccessFailureIsIdempotent() {
+		PaymentRefund alreadyFailed = PaymentRefund.restore(
+				REFUND,
+				PAYMENT,
+				Money.of(new BigDecimal("25.00"), CurrencyCode.USD),
+				"단순 변심",
+				"refund-idem-1",
+				RefundStatus.FAILED,
+				PROVIDER_REFUND_ID,
+				"declined",
+				null,
+				Instant.parse("2026-01-01T00:00:00Z"));
+		when(verificationPort.verify("payload", "sig")).thenReturn(refundEvent("failed"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(succeededRefund()));
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT))
+				.thenReturn(Optional.of(approvedPayment()));
+		when(stripeRefundPort.retrieveRefund(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.of(stripeRefundResult("failed", "declined")));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+		when(paymentRefundRepositoryPort.findByRefundUuidForUpdate(REFUND))
+				.thenReturn(Optional.of(alreadyFailed));
+
+		service.handleWebhook("payload", "sig");
+
+		verify(paymentRefundRepositoryPort, never()).update(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
+	}
+
+	@Test
+	@DisplayName("provider_refund_id 없으면 metadata refundUuid 로 매핑한다")
+	void resolvesRefundByMetadataWhenProviderIdMissing() {
+		when(verificationPort.verify("payload", "sig"))
+				.thenReturn(refundEventWithoutProviderLookup("succeeded"));
+		when(webhookRepositoryPort.tryInsertReceived(EVENT_ID, null, "refund.updated"))
+				.thenReturn(ClaimResult.CLAIMED);
+		when(paymentRefundRepositoryPort.findByProviderRefundId(PROVIDER_REFUND_ID))
+				.thenReturn(Optional.empty());
+		when(paymentRefundRepositoryPort.findByRefundUuid(REFUND))
+				.thenReturn(Optional.of(processingRefund()));
+		when(webhookRepositoryPort.findByProviderEventIdForUpdate(EVENT_ID))
+				.thenReturn(Optional.of(receivedWebhook()));
+		when(paymentRefundRepositoryPort.findByRefundUuidForUpdate(REFUND))
+				.thenReturn(Optional.of(processingRefund()));
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT))
+				.thenReturn(Optional.of(approvedPayment()));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT))
+				.thenReturn(Optional.of(copySucceeded(approvedPayment())));
+
+		service.handleWebhook("payload", "sig");
+
+		verify(paymentRefundRepositoryPort).findByRefundUuid(REFUND);
+		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
 	}
 
 	@Test
@@ -537,7 +738,8 @@ class HandleStripeWebhookServiceTest {
 						PAYMENT.toString(),
 						PAYMENT.toString(),
 						TRADE.toString(),
-						environment)));
+						environment)),
+				Optional.empty());
 	}
 
 	private static VerifiedStripeWebhookEvent expiredEvent(String environment) {
@@ -553,7 +755,73 @@ class HandleStripeWebhookServiceTest {
 						PAYMENT.toString(),
 						PAYMENT.toString(),
 						TRADE.toString(),
-						environment)));
+						environment)),
+				Optional.empty());
+	}
+
+	private static VerifiedStripeWebhookEvent refundEvent(String status) {
+		return new VerifiedStripeWebhookEvent(
+				EVENT_ID,
+				"refund.updated",
+				Optional.empty(),
+				Optional.of(new RefundEvent(
+						PROVIDER_REFUND_ID,
+						status,
+						2500L,
+						"usd",
+						null,
+						INTENT_ID,
+						CHARGE_ID,
+						PAYMENT.toString(),
+						REFUND.toString(),
+						"local")));
+	}
+
+	private static VerifiedStripeWebhookEvent refundEventWithoutProviderLookup(String status) {
+		return refundEvent(status);
+	}
+
+	private static PaymentRefund processingRefund() {
+		PaymentRefund refund = PaymentRefund.restore(
+				REFUND,
+				PAYMENT,
+				Money.of(new BigDecimal("25.00"), CurrencyCode.USD),
+				"단순 변심",
+				"refund-idem-1",
+				RefundStatus.PROCESSING,
+				PROVIDER_REFUND_ID,
+				null,
+				null,
+				Instant.parse("2026-01-01T00:00:00Z"));
+		return refund;
+	}
+
+	private static PaymentRefund succeededRefund() {
+		return PaymentRefund.restore(
+				REFUND,
+				PAYMENT,
+				Money.of(new BigDecimal("25.00"), CurrencyCode.USD),
+				"단순 변심",
+				"refund-idem-1",
+				RefundStatus.SUCCEEDED,
+				PROVIDER_REFUND_ID,
+				null,
+				Instant.parse("2026-01-01T03:00:00Z"),
+				Instant.parse("2026-01-01T00:00:00Z"));
+	}
+
+	private static RefundResult stripeRefundResult(String status, String failureReason) {
+		return new RefundResult(
+				PROVIDER_REFUND_ID,
+				status,
+				new BigDecimal("25.00"),
+				"usd",
+				failureReason,
+				INTENT_ID,
+				CHARGE_ID,
+				PAYMENT.toString(),
+				REFUND.toString(),
+				"local");
 	}
 
 	private static PaymentIntentSnapshot succeededIntent(String environment) {

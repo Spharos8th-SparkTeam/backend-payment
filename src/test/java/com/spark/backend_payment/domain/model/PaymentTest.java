@@ -697,6 +697,25 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("환불 사후 실패 복구는 REFUNDED를 SUCCEEDED로 되돌리고 승인 정보를 유지한다")
+	void restoresSucceededAfterRefundFailure() {
+		Payment payment = paymentIn(PaymentStatus.REFUNDED);
+		Instant approvedAt = payment.getApprovedAt();
+		String chargeId = payment.getProviderChargeId();
+
+		Optional<PaymentStatusChange> change = payment.restoreSucceededAfterRefundFailure(
+				"Stripe refund failed after success", PaymentChangeSource.WEBHOOK);
+
+		assertThat(change).isPresent();
+		assertThat(change.get().previousStatus()).isEqualTo(PaymentStatus.REFUNDED);
+		assertThat(change.get().currentStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(change.get().changeSource()).isEqualTo(PaymentChangeSource.WEBHOOK);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(payment.getApprovedAt()).isEqualTo(approvedAt);
+		assertThat(payment.getProviderChargeId()).isEqualTo(chargeId);
+	}
+
+	@Test
 	@DisplayName("구매자 본인이면 통과하고 다른 사용자거나 null이면 접근을 거절한다")
 	void verifiesBuyer() {
 		Payment payment = newPayment();

@@ -2,9 +2,11 @@ package com.spark.backend_payment.adaptor.in.web.controller;
 
 import com.spark.backend_payment.adaptor.in.web.auth.LoginMember;
 import com.spark.backend_payment.adaptor.in.web.request.CreatePaymentRequest;
+import com.spark.backend_payment.adaptor.in.web.request.RefundPaymentRequest;
 import com.spark.backend_payment.adaptor.in.web.response.CancelPaymentResponse;
 import com.spark.backend_payment.adaptor.in.web.response.CreatePaymentResponse;
 import com.spark.backend_payment.adaptor.in.web.response.PaymentDetailResponse;
+import com.spark.backend_payment.adaptor.in.web.response.RefundPaymentResponse;
 import com.spark.backend_payment.application.port.in.CancelPaymentResult;
 import com.spark.backend_payment.application.port.in.CancelPaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentResult;
@@ -12,6 +14,8 @@ import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
 import com.spark.backend_payment.application.port.in.GetPaymentDetailUseCase;
 import com.spark.backend_payment.application.port.in.PaymentDetailResult;
+import com.spark.backend_payment.application.port.in.RefundPaymentResult;
+import com.spark.backend_payment.application.port.in.RefundPaymentUseCase;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.response.ApiResponse;
@@ -44,16 +48,19 @@ public class PaymentController {
 	private final GetPaymentDetailUseCase getPaymentDetailUseCase;
 	private final CreatePaymentUseCase createPaymentUseCase;
 	private final CancelPaymentUseCase cancelPaymentUseCase;
+	private final RefundPaymentUseCase refundPaymentUseCase;
 	private final LoginMember loginMember;
 
 	public PaymentController(
 			GetPaymentDetailUseCase getPaymentDetailUseCase,
 			CreatePaymentUseCase createPaymentUseCase,
 			CancelPaymentUseCase cancelPaymentUseCase,
+			RefundPaymentUseCase refundPaymentUseCase,
 			LoginMember loginMember) {
 		this.getPaymentDetailUseCase = getPaymentDetailUseCase;
 		this.createPaymentUseCase = createPaymentUseCase;
 		this.cancelPaymentUseCase = cancelPaymentUseCase;
+		this.refundPaymentUseCase = refundPaymentUseCase;
 		this.loginMember = loginMember;
 	}
 
@@ -135,5 +142,33 @@ public class PaymentController {
 		CancelPaymentResult result =
 				cancelPaymentUseCase.cancelPayment(paymentUuid, authenticatedMemberUuid);
 		return ApiResponse.success(CancelPaymentResponse.from(result));
+	}
+
+	@Operation(
+			summary = "결제 환불",
+			description = "승인 완료(SUCCEEDED) 결제를 전액 환불한다. Stripe Refund가 pending이면 refundStatus=PROCESSING을 반환한다.")
+	@PostMapping("/{paymentUuid}/refund")
+	public ApiResponse<RefundPaymentResponse> refundPayment(
+			@PathVariable UUID paymentUuid,
+			@Valid @RequestBody RefundPaymentRequest request,
+			@Parameter(
+							name = LoginMember.MEMBER_UUID_HEADER,
+							description = "Gateway가 전달하는 인증된 회원 UUID",
+							required = true,
+							in = ParameterIn.HEADER,
+							schema = @Schema(type = "string", format = "uuid"))
+					@RequestHeader(LoginMember.MEMBER_UUID_HEADER)
+					UUID memberUuid,
+			@Parameter(
+							name = IDEMPOTENCY_KEY_HEADER,
+							description = "환불 요청 멱등 키",
+							required = true,
+							in = ParameterIn.HEADER)
+					@RequestHeader(IDEMPOTENCY_KEY_HEADER)
+					String idempotencyKey) {
+		UUID authenticatedMemberUuid = loginMember.requireMatching(memberUuid);
+		RefundPaymentResult result = refundPaymentUseCase.refundPayment(
+				paymentUuid, authenticatedMemberUuid, request.reason(), idempotencyKey);
+		return ApiResponse.success(RefundPaymentResponse.from(result));
 	}
 }

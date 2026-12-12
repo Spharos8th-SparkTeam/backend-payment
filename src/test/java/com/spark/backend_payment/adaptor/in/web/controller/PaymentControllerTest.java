@@ -21,6 +21,8 @@ import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
 import com.spark.backend_payment.application.port.in.GetPaymentDetailUseCase;
 import com.spark.backend_payment.application.port.in.PaymentDetailResult;
+import com.spark.backend_payment.application.port.in.RefundPaymentResult;
+import com.spark.backend_payment.application.port.in.RefundPaymentUseCase;
 import com.spark.backend_payment.common.error.BusinessException;
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.error.GlobalExceptionHandler;
@@ -50,7 +52,9 @@ class PaymentControllerTest {
 	private static final UUID PAYMENT_UUID = UUID.fromString("11111111-1111-1111-1111-111111111111");
 	private static final UUID MEMBER_UUID = UUID.fromString("33333333-3333-3333-3333-333333333333");
 	private static final UUID TRADE_UUID = UUID.fromString("22222222-2222-2222-2222-222222222222");
+	private static final UUID REFUND_UUID = UUID.fromString("55555555-5555-5555-5555-555555555555");
 	private static final String IDEMPOTENCY_KEY = "idem-create-1";
+	private static final String REFUND_IDEMPOTENCY_KEY = "idem-refund-1";
 	private static final String INTERNAL_TOKEN = "internal-token";
 	private static final String CREATE_PAYMENT_BODY =
 			"""
@@ -63,6 +67,12 @@ class PaymentControllerTest {
 			}
 			"""
 					.formatted(TRADE_UUID);
+	private static final String REFUND_PAYMENT_BODY =
+			"""
+			{
+			  "reason": "단순 변심"
+			}
+			""";
 
 	@Mock
 	private GetPaymentDetailUseCase getPaymentDetailUseCase;
@@ -72,6 +82,9 @@ class PaymentControllerTest {
 
 	@Mock
 	private CancelPaymentUseCase cancelPaymentUseCase;
+
+	@Mock
+	private RefundPaymentUseCase refundPaymentUseCase;
 
 	@Mock
 	private LoginMember loginMember;
@@ -84,7 +97,11 @@ class PaymentControllerTest {
 		validator.afterPropertiesSet();
 		mockMvc = MockMvcBuilders.standaloneSetup(
 						new PaymentController(
-								getPaymentDetailUseCase, createPaymentUseCase, cancelPaymentUseCase, loginMember))
+								getPaymentDetailUseCase,
+								createPaymentUseCase,
+								cancelPaymentUseCase,
+								refundPaymentUseCase,
+								loginMember))
 				.setControllerAdvice(new GlobalExceptionHandler(), new PaymentDomainExceptionHandler())
 				.setValidator(validator)
 				.setMessageConverters(new JacksonJsonHttpMessageConverter())
@@ -337,6 +354,54 @@ class PaymentControllerTest {
 						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
 				.andExpect(status().isForbidden())
 				.andExpect(jsonPath("$.code").value(ErrorCode.PAYMENT_ACCESS_DENIED.getCode()));
+	}
+
+	@Test
+	@DisplayName("결제 환불 성공 시 200과 RefundPaymentResponse를 반환한다")
+	void refundsPaymentAndReturnsOk() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(refundPaymentUseCase.refundPayment(
+						PAYMENT_UUID, MEMBER_UUID, "단순 변심", REFUND_IDEMPOTENCY_KEY))
+				.thenReturn(new RefundPaymentResult(
+						PAYMENT_UUID,
+						REFUND_UUID,
+						"REFUNDED",
+						"SUCCEEDED",
+						new BigDecimal("25.00"),
+						"USD",
+						Instant.parse("2026-01-01T02:00:00Z")));
+
+		mockMvc.perform(post("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString())
+						.header(PaymentController.IDEMPOTENCY_KEY_HEADER, REFUND_IDEMPOTENCY_KEY)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content(REFUND_PAYMENT_BODY))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.success").value(true))
+				.andExpect(jsonPath("$.data.paymentUuid").value(PAYMENT_UUID.toString()))
+				.andExpect(jsonPath("$.data.refundUuid").value(REFUND_UUID.toString()))
+				.andExpect(jsonPath("$.data.paymentStatus").value("REFUNDED"))
+				.andExpect(jsonPath("$.data.refundStatus").value("SUCCEEDED"))
+				.andExpect(jsonPath("$.data.amount").value(25.00))
+				.andExpect(jsonPath("$.data.currencyCode").value("USD"));
+
+		verify(refundPaymentUseCase)
+				.refundPayment(PAYMENT_UUID, MEMBER_UUID, "단순 변심", REFUND_IDEMPOTENCY_KEY);
+	}
+
+	@Test
+	@DisplayName("환불 reason 누락은 400을 반환한다")
+	void refundMissingReasonReturnsBadRequest() throws Exception {
+		mockMvc.perform(post("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString())
+						.header(PaymentController.IDEMPOTENCY_KEY_HEADER, REFUND_IDEMPOTENCY_KEY)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{ "reason": " " }
+								"""))
+				.andExpect(status().isBadRequest());
+
+		verify(refundPaymentUseCase, never()).refundPayment(any(), any(), any(), any());
 	}
 
 	@Test

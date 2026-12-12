@@ -6,6 +6,7 @@ import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.config.StripeProperties;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
+import com.stripe.model.Refund;
 import com.stripe.model.StripeObject;
 import com.stripe.model.checkout.Session;
 import com.stripe.net.Webhook;
@@ -28,7 +29,6 @@ public class StripeWebhookVerificationAdaptor implements StripeWebhookVerificati
 	public VerifiedStripeWebhookEvent verify(String payload, String stripeSignature) {
 		String secret = stripeProperties.getWebhookSecret();
 		if (secret == null || secret.isBlank()) {
-			// 기동 검증과 별개로 요청 시점에 누락되면 설정 오류로 취급한다(400으로 숨기지 않음).
 			throw new IllegalStateException("STRIPE_WEBHOOK_SECRET 가 없습니다.");
 		}
 		if (stripeSignature == null || stripeSignature.isBlank()) {
@@ -41,10 +41,15 @@ public class StripeWebhookVerificationAdaptor implements StripeWebhookVerificati
 		try {
 			Event event = Webhook.constructEvent(payload, stripeSignature, secret.trim());
 			Optional<CheckoutSessionEvent> sessionEvent = Optional.empty();
-			if (event.getType() != null && event.getType().startsWith("checkout.session.")) {
+			Optional<RefundEvent> refundEvent = Optional.empty();
+			String type = event.getType();
+			if (type != null && type.startsWith("checkout.session.")) {
 				sessionEvent = deserializeCheckoutSession(event);
+			} else if (type != null && type.startsWith("refund.")) {
+				refundEvent = deserializeRefund(event);
 			}
-			return new VerifiedStripeWebhookEvent(event.getId(), event.getType(), sessionEvent);
+			return new VerifiedStripeWebhookEvent(
+					event.getId(), event.getType(), sessionEvent, refundEvent);
 		} catch (SignatureVerificationException exception) {
 			log.warn("Stripe 웹훅 서명 검증 실패. type={}", exception.getClass().getSimpleName());
 			throw new BusinessException(ErrorCode.INVALID_STRIPE_WEBHOOK_SIGNATURE);
@@ -85,6 +90,47 @@ public class StripeWebhookVerificationAdaptor implements StripeWebhookVerificati
 						session.getClientReferenceId(),
 						paymentUuid,
 						tradeUuid,
+						environment));
+	}
+
+	private static Optional<RefundEvent> deserializeRefund(Event event) {
+		StripeObject stripeObject = event.getDataObjectDeserializer().getObject().orElse(null);
+		if (!(stripeObject instanceof Refund refund)) {
+			log.warn(
+					"Refund 웹훅 역직렬화 실패. eventId={}, eventType={}",
+					event.getId(),
+					event.getType());
+			return Optional.empty();
+		}
+
+		Map<String, String> metadata = refund.getMetadata();
+		String paymentUuid = metadata == null ? null : metadata.get("paymentUuid");
+		String refundUuid = metadata == null ? null : metadata.get("refundUuid");
+		String environment = metadata == null ? null : metadata.get("environment");
+		String paymentIntentId = refund.getPaymentIntent();
+		if (paymentIntentId != null && paymentIntentId.isBlank()) {
+			paymentIntentId = null;
+		}
+		String chargeId = refund.getCharge();
+		if (chargeId != null && chargeId.isBlank()) {
+			chargeId = null;
+		}
+		String failureReason = refund.getFailureReason();
+		if (failureReason != null && failureReason.isBlank()) {
+			failureReason = null;
+		}
+
+		return Optional.of(
+				new RefundEvent(
+						refund.getId(),
+						refund.getStatus(),
+						refund.getAmount(),
+						refund.getCurrency(),
+						failureReason,
+						paymentIntentId,
+						chargeId,
+						paymentUuid,
+						refundUuid,
 						environment));
 	}
 }

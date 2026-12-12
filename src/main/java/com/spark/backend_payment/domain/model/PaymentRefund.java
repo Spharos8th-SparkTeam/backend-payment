@@ -24,6 +24,7 @@ public class PaymentRefund {
 	private String providerRefundId;
 	private String failureReason;
 	private Instant completedAt;
+	private Instant createdAt;
 
 	private PaymentRefund(
 			UUID refundUuid, UUID paymentUuid, Money amount, String reason, String idempotencyKey) {
@@ -61,7 +62,8 @@ public class PaymentRefund {
 			RefundStatus status,
 			String providerRefundId,
 			String failureReason,
-			Instant completedAt) {
+			Instant completedAt,
+			Instant createdAt) {
 		Payment.requireNonNull(refundUuid, "환불 식별자");
 		Payment.requireNonNull(paymentUuid, "결제 식별자");
 		Payment.requireNonNull(amount, "환불 금액");
@@ -80,6 +82,7 @@ public class PaymentRefund {
 		refund.providerRefundId = providerRefundId;
 		refund.failureReason = failureReason;
 		refund.completedAt = completedAt;
+		refund.createdAt = createdAt;
 		return refund;
 	}
 
@@ -138,8 +141,43 @@ public class PaymentRefund {
 		this.failureReason = failureReason;
 	}
 
+	/**
+	 * Stripe가 이미 성공 처리된 환불을 사후 실패로 확정한 경우의 복구 전이.
+	 * 일반 {@link #fail(String)} 과 구분하며, 동일 PG 환불 ID에 대해서만 허용한다.
+	 */
+	public void failAfterSucceeded(String failureReason, String expectedProviderRefundId) {
+		Payment.requireText(failureReason, MAX_REASON_LENGTH, "환불 실패 사유");
+		Payment.requireText(expectedProviderRefundId, MAX_PROVIDER_ID_LENGTH, "PG 환불 식별자");
+
+		if (status == RefundStatus.FAILED) {
+			if (!expectedProviderRefundId.equals(this.providerRefundId)) {
+				throw new InvalidRefundStateTransitionException("이미 다른 PG 환불 정보로 실패 처리된 환불입니다.");
+			}
+			return;
+		}
+		if (status != RefundStatus.SUCCEEDED) {
+			throw new InvalidRefundStateTransitionException(
+					"성공 확정 이후 실패 복구는 SUCCEEDED에서만 허용됩니다. status=" + status);
+		}
+		if (!expectedProviderRefundId.equals(this.providerRefundId)) {
+			throw new InvalidRefundStateTransitionException("기존 PG 환불 ID와 전달받은 PG 환불 ID가 일치하지 않습니다.");
+		}
+
+		status = RefundStatus.FAILED;
+		this.failureReason = failureReason;
+		// 더 이상 성공 완료 상태가 아니므로 refundedAt 산출 기준(completedAt)을 해제한다.
+		this.completedAt = null;
+	}
+
+	/** 분쟁으로 환불이 실패한 경우 추가 환불 시 중복 보상 위험이 있다. */
+	public boolean blocksNewRefundDueToDispute() {
+		return status == RefundStatus.FAILED
+				&& failureReason != null
+				&& failureReason.contains("charge_for_pending_refund_disputed");
+	}
+
 	public boolean blocksNewRefund() {
-		return status.blocksNewRefund();
+		return status.blocksNewRefund() || blocksNewRefundDueToDispute();
 	}
 
 	private void assertProviderAmountMatches(BigDecimal providerAmount, String providerCurrencyCode) {
@@ -189,5 +227,10 @@ public class PaymentRefund {
 
 	public Instant getCompletedAt() {
 		return completedAt;
+	}
+
+	/** DB 생성 시각. 신규 request() 직후·미영속 객체는 null일 수 있다. */
+	public Instant getCreatedAt() {
+		return createdAt;
 	}
 }
