@@ -35,8 +35,9 @@ Success/Cancel URL 도달만으로 성공·취소를 확정하지 않는다. 웹
 ### Session expired
 
 - Stripe 조회 결과가 `expired`로 **확정**된 경우에만 해당 결제를 `CANCELED`로 커밋한다.
-- 동일 멱등 키로는 신규 결제를 만들지 않는다 (`INVALID_PAYMENT_STATE` / `CHECKOUT_SESSION_UNAVAILABLE`).
-- 새 멱등 키로 요청하면 만료 슬롯 해제 후 재결제가 가능하다.
+- 만료 Session을 확인한 현재 요청은 결제를 `CANCELED`로 커밋한 뒤 `CHECKOUT_SESSION_UNAVAILABLE`(`4904`)를 반환한다.
+- 이후 동일 멱등 키로 재요청하면 신규 결제를 만들지 않고 `PAYMENT_RETRY_WITH_NEW_KEY`(`409` / `4905`)를 반환한다.
+- 새 멱등 키로 요청하면 만료 슬롯 해제 후 재결제가 가능하다. `4905`는 신규 키 사용 가능 여부만 알리며 결제 성공을 보장하지 않는다.
 - `complete`·조회 실패·타임아웃·Session 미연결은 임의 취소하지 않는다.
 
 ### 사용자 결제 취소
@@ -129,6 +130,18 @@ Response `data`:
 2. Success: `paymentUuid` 쿼리로 상세 조회 API 호출해 상태 확인
 3. Cancel URL 도달만으로 자동 CANCELED 되지 않는다. 취소를 확정하려면 `POST /api/v1/payments/{paymentUuid}/cancel` 호출
 4. Session 만료 후 재결제: **새 Idempotency-Key** 사용
+5. 동일 키의 `FAILED` / `CANCELED` 재요청은 `409` / `4905`이다. 이 응답을 받으면 새 Idempotency-Key를 발급한다.
+6. 502 / 5200은 기존 멱등 키를 유지한다. 4900, 4902, 4904는 신규 키 교체 신호로 사용하지 않는다.
+7. 최초 502에서 `paymentUuid`를 저장하지 못했더라도, 동일 키 재요청의 `4905`로 신규 키 사용 가능 여부를 판단한다.
+
+| 응답 | 처리 정책 |
+|---|---|
+| 502 / 5200 | 기존 멱등 키 유지 |
+| 409 / 4900 | 기존 상태 오류 처리 |
+| 409 / 4901 | 동일 키 요청 데이터 충돌 처리 |
+| 409 / 4902 | 활성 결제 존재 처리 |
+| 409 / 4904 | 기존 Session 사용 불가 정책 유지 |
+| 409 / 4905 | 신규 멱등 키 발급 가능 |
 
 ## Swagger Sandbox 테스트
 
@@ -140,8 +153,8 @@ Response `data`:
 
 ## Stripe 장애
 
-- **미생성 확정**(InvalidRequest·인증/권한 등): READY → FAILED, 이력·failedAt 저장, 활성 슬롯 해제. 동일 멱등 키 재생성 금지, 신규 멱등 키로 재결제 가능
-- **생성 여부 불확실**(연결 실패·타임아웃·429·5xx): READY 유지. 동일 멱등 키로 Session 복구 가능
+- **미생성 확정**(InvalidRequest·인증/권한 등): READY → FAILED, 이력·failedAt 저장, 활성 슬롯 해제. 최초 응답은 502 / 5200이며 기존 멱등 키를 유지한다. 동일 멱등 키 재요청은 재생성하지 않고 409 / 4905를 반환한다. 신규 멱등 키로 재결제할 수 있으나, 거래 상태·구매자·활성 결제 검증은 그대로 적용된다.
+- **생성 여부 불확실**(연결 실패·타임아웃·429·5xx): READY와 기존 멱등 키를 유지한다. 동일 멱등 키로 Session 복구 가능하며, 이 경우 4905를 반환하지 않는다.
 - 멱등 키 처리 중 충돌: 기존 재조회 복구 유지
 - Stripe Idempotency-Key: `checkout-session:{paymentUuid}` (무기한 보장 가정 금지)
 

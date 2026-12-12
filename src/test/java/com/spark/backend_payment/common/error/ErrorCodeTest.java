@@ -48,7 +48,17 @@ class ErrorCodeTest {
     @Test
     @DisplayName("정의된 ErrorCode 개수가 예상과 일치한다")
     void definedErrorCodeCount() {
-        assertThat(Arrays.asList(ErrorCode.values())).hasSize(25);
+        assertThat(Arrays.asList(ErrorCode.values())).hasSize(26);
+    }
+
+    @Test
+    @DisplayName("PAYMENT_RETRY_WITH_NEW_KEY는 409와 4905를 사용한다")
+    void paymentRetryWithNewKeyContract() {
+        ErrorCode errorCode = ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY;
+
+        assertThat(errorCode.getHttpStatus()).isEqualTo(409);
+        assertThat(errorCode.getCode()).isEqualTo(4905);
+        assertThat(errorCode.getMessage()).isEqualTo("종료된 결제입니다. 새로운 멱등 키로 다시 시도해 주세요.");
     }
 
     private boolean isCodeInRange(int httpStatus, int code) {

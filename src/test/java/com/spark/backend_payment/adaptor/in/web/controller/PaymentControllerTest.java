@@ -313,6 +313,26 @@ class PaymentControllerTest {
 	}
 
 	@Test
+	@DisplayName("종료된 동일 키 재요청은 HTTP 409와 PAYMENT_RETRY_WITH_NEW_KEY를 반환한다")
+	void createPaymentRetryWithNewKeyReturnsConflict() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(createPaymentUseCase.createPayment(any(CreatePaymentCommand.class)))
+				.thenThrow(new BusinessException(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY));
+
+		mockMvc.perform(post("/api/v1/payments")
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString())
+						.header(LoginMember.INTERNAL_TOKEN_HEADER, INTERNAL_TOKEN)
+						.header(PaymentController.IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content(CREATE_PAYMENT_BODY))
+				.andExpect(status().isConflict())
+				.andExpect(jsonPath("$.status").value(409))
+				.andExpect(jsonPath("$.code").value(4905))
+				.andExpect(jsonPath("$.message")
+						.value("종료된 결제입니다. 새로운 멱등 키로 다시 시도해 주세요."));
+	}
+
+	@Test
 	@DisplayName("활성 결제 중복은 ACTIVE_PAYMENT_EXISTS를 반환한다")
 	void createPaymentActiveExistsReturnsConflict() throws Exception {
 		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);

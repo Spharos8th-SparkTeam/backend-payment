@@ -116,19 +116,21 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				|| existing.getStatus() == PaymentStatus.REFUNDED) {
 			throw new BusinessException(ErrorCode.ACTIVE_PAYMENT_EXISTS);
 		}
-		if (existing.getStatus() == PaymentStatus.FAILED
-				|| existing.getStatus() == PaymentStatus.CANCELED) {
-			// 동일 멱등 키로는 신규 결제를 만들지 않는다.
-			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+		if (isEndedForRetry(existing)) {
+			// 동일 멱등 키로는 신규 결제를 만들지 않는다. 종료가 확정된 경우에만 신규 키 사용을 안내한다.
+			throw new BusinessException(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
 		}
 
 		// 금액 스냅샷은 유지하고, 거래 payable 여부만 재검증한다.
 		assertTradeStillPayable(command);
 
-		CheckoutSessionResult session = ensureCheckoutSession(existing);
+		CheckoutSessionResult session = ensureCheckoutSession(existing, command);
 		Payment refreshed = paymentRepositoryPort
 				.findByPaymentUuid(existing.getPaymentUuid())
 				.orElse(existing);
+		if (isEndedForRetry(refreshed)) {
+			throwRetryWithNewKeyIfEnded(refreshed, command);
+		}
 		return toResult(refreshed, session.checkoutUrl(), true);
 	}
 
@@ -181,8 +183,8 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		}
 
 		Payment payment = creation.payment();
-		CheckoutSessionResult session = createCheckoutSessionForNewPayment(payment);
-		attachSession(payment.getPaymentUuid(), session.sessionId());
+		CheckoutSessionResult session = createCheckoutSessionForNewPayment(payment, command);
+		attachSession(payment.getPaymentUuid(), session.sessionId(), command);
 
 		Payment attached = paymentRepositoryPort
 				.findByPaymentUuid(payment.getPaymentUuid())
@@ -215,28 +217,31 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		throw activeExists;
 	}
 
-	private CheckoutSessionResult ensureCheckoutSession(Payment payment) {
+	private CheckoutSessionResult ensureCheckoutSession(Payment payment, CreatePaymentCommand command) {
 		if (payment.getProviderSessionId() != null) {
 			return requireOpenCheckoutSession(payment);
 		}
 
 		if (!payment.canCreateCheckoutSession()) {
+			throwIfEndedForRetry(payment, command);
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
 
-		CheckoutSessionResult created = createOrRecoverSession(payment);
-		attachSession(payment.getPaymentUuid(), created.sessionId());
+		CheckoutSessionResult created = createOrRecoverSession(payment, command);
+		attachSession(payment.getPaymentUuid(), created.sessionId(), command);
 		return created;
 	}
 
-	private CheckoutSessionResult createCheckoutSessionForNewPayment(Payment payment) {
+	private CheckoutSessionResult createCheckoutSessionForNewPayment(
+			Payment payment, CreatePaymentCommand command) {
 		if (!payment.canCreateCheckoutSession()) {
+			throwIfEndedForRetry(payment, command);
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
-		return createOrRecoverSession(payment);
+		return createOrRecoverSession(payment, command);
 	}
 
-	private CheckoutSessionResult createOrRecoverSession(Payment payment) {
+	private CheckoutSessionResult createOrRecoverSession(Payment payment, CreatePaymentCommand command) {
 		try {
 			return stripeCheckoutPort.createCheckoutSession(
 					new CreateCheckoutSessionCommand(
@@ -247,7 +252,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 							StripeCheckoutIdempotencyKeys.forCheckoutSession(payment.getPaymentUuid()),
 							stripeProperties.getEnvironment()));
 		} catch (CheckoutSessionCreationInProgressException inProgress) {
-			return waitForPeerAttachedSession(payment.getPaymentUuid());
+			return waitForPeerAttachedSession(payment, command);
 		} catch (CheckoutSessionCreationRejectedException rejected) {
 			// 미생성 확정: TX 밖에서 실패를 커밋한 뒤 예외를 던져 롤백되지 않게 한다.
 			markCheckoutSessionCreationFailed(
@@ -292,21 +297,21 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		}
 	}
 
-	private CheckoutSessionResult waitForPeerAttachedSession(UUID paymentUuid) {
+	private CheckoutSessionResult waitForPeerAttachedSession(
+			Payment expected, CreatePaymentCommand command) {
 		for (int attempt = 0; attempt < SESSION_WAIT_MAX_ATTEMPTS; attempt++) {
 			sleepQuietly(SESSION_WAIT_INTERVAL_MS);
 
 			Payment current = paymentRepositoryPort
-					.findByPaymentUuid(paymentUuid)
+					.findByPaymentUuid(expected.getPaymentUuid())
 					.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
 
 			if (current.getStatus() == PaymentStatus.SUCCEEDED
 					|| current.getStatus() == PaymentStatus.REFUNDED) {
 				throw new BusinessException(ErrorCode.ACTIVE_PAYMENT_EXISTS);
 			}
-			if (current.getStatus() == PaymentStatus.FAILED
-					|| current.getStatus() == PaymentStatus.CANCELED) {
-				throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+			if (isEndedForRetry(current)) {
+				throwRetryWithNewKeyIfEnded(current, command);
 			}
 
 			if (current.getProviderSessionId() != null) {
@@ -314,6 +319,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			}
 
 			if (!current.canCreateCheckoutSession()) {
+				throwIfEndedForRetry(current, command);
 				throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 			}
 		}
@@ -423,17 +429,52 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		}
 	}
 
-	private void attachSession(UUID paymentUuid, String sessionId) {
-		transactionTemplate.executeWithoutResult(status -> {
-			Payment current = paymentRepositoryPort
-					.findByPaymentUuidForUpdate(paymentUuid)
-					.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
-			PaymentStatusChange change =
-					current.attachCheckoutSession(sessionId, PaymentChangeSource.SYSTEM).orElse(null);
-			if (change != null) {
-				paymentRepositoryPort.update(current, change);
+	private void attachSession(UUID paymentUuid, String sessionId, CreatePaymentCommand command) {
+		try {
+			transactionTemplate.executeWithoutResult(status -> {
+				Payment current = paymentRepositoryPort
+						.findByPaymentUuidForUpdate(paymentUuid)
+						.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
+				if (isEndedForRetry(current)) {
+					throwRetryWithNewKeyIfEnded(current, command);
+				}
+				PaymentStatusChange change =
+						current.attachCheckoutSession(sessionId, PaymentChangeSource.SYSTEM).orElse(null);
+				if (change != null) {
+					paymentRepositoryPort.update(current, change);
+				}
+			});
+		} catch (ConcurrentPaymentUpdateException concurrent) {
+			Payment latest = paymentRepositoryPort.findByPaymentUuid(paymentUuid).orElse(null);
+			if (latest != null && isEndedForRetry(latest)) {
+				throwRetryWithNewKeyIfEnded(latest, command);
 			}
-		});
+			throw concurrent;
+		}
+	}
+
+	private void throwIfEndedForRetry(Payment payment, CreatePaymentCommand command) {
+		if (isEndedForRetry(payment)) {
+			throwRetryWithNewKeyIfEnded(payment, command);
+		}
+	}
+
+	private void throwRetryWithNewKeyIfEnded(Payment payment, CreatePaymentCommand command) {
+		payment.verifyBuyer(command.buyerUuid());
+		payment.assertSameRequest(
+				command.tradeUuid(),
+				command.buyerUuid(),
+				command.method(),
+				command.termsCode(),
+				command.termsVersion());
+		if (isEndedForRetry(payment)) {
+			throw new BusinessException(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+		}
+	}
+
+	private static boolean isEndedForRetry(Payment payment) {
+		return payment.getStatus() == PaymentStatus.FAILED
+				|| payment.getStatus() == PaymentStatus.CANCELED;
 	}
 
 	private void assertTradeStillPayable(CreatePaymentCommand command) {

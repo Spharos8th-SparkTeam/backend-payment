@@ -70,7 +70,10 @@ public class PaymentController {
 		this.loginMember = loginMember;
 	}
 
-	@Operation(summary = "결제 요청 생성", description = "Stripe Checkout Session을 생성하고 checkoutUrl을 반환한다.")
+	@Operation(
+			summary = "결제 요청 생성",
+			description =
+					"Stripe Checkout Session을 생성하고 checkoutUrl을 반환한다. 동일 멱등 키의 FAILED/CANCELED 결제는 409/4905로 신규 키 사용 가능 여부를 알린다.")
 	@PostMapping
 	public ResponseEntity<ApiResponse<CreatePaymentResponse>> createPayment(
 			@Valid @RequestBody CreatePaymentRequest request,

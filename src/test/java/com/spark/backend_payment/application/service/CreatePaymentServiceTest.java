@@ -328,7 +328,7 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
-	@DisplayName("확정 실패 후 동일 멱등 키로는 재생성하지 않는다")
+	@DisplayName("확정 실패 후 동일 멱등 키 재요청은 PAYMENT_RETRY_WITH_NEW_KEY다")
 	void rejectsSameIdempotencyKeyAfterCreateRejected() {
 		Payment failed = failedPayment(
 				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), IDEMPOTENCY);
@@ -337,10 +337,11 @@ class CreatePaymentServiceTest {
 		assertThatThrownBy(() -> service.createPayment(command()))
 				.isInstanceOf(BusinessException.class)
 				.extracting(ex -> ((BusinessException) ex).getErrorCode())
-				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
 
 		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
 		verify(paymentRepositoryPort, never()).insert(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
 	}
 
 	@Test
@@ -633,7 +634,7 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
-	@DisplayName("기존 멱등 키로 만료 복구된 결제에 새 결제를 만들지 않는다")
+	@DisplayName("CANCELED 상태의 동일 멱등 키 재요청은 PAYMENT_RETRY_WITH_NEW_KEY다")
 	void rejectsSameIdempotencyKeyAfterExpiredCancel() {
 		Payment canceled = canceledPayment(
 				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), IDEMPOTENCY, "cs_test_1");
@@ -642,10 +643,12 @@ class CreatePaymentServiceTest {
 		assertThatThrownBy(() -> service.createPayment(command()))
 				.isInstanceOf(BusinessException.class)
 				.extracting(ex -> ((BusinessException) ex).getErrorCode())
-				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
 
 		verify(tradeQueryPort, never()).findPayableTrade(any(), any(), any());
 		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
 	}
 
 	@Test
@@ -816,7 +819,7 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
-	@DisplayName("재조회 중 선행 결제가 FAILED면 INVALID_PAYMENT_STATE다")
+	@DisplayName("재조회 중 선행 결제가 FAILED면 PAYMENT_RETRY_WITH_NEW_KEY다")
 	void failsWhenPeerPaymentBecomesFailedDuringWait() {
 		Payment existing = readyPayment(UUID.fromString("12121212-1212-1212-1212-121212121212"));
 		Payment failed = Payment.restore(
@@ -852,9 +855,10 @@ class CreatePaymentServiceTest {
 		assertThatThrownBy(() -> service.createPayment(command()))
 				.isInstanceOf(BusinessException.class)
 				.extracting(ex -> ((BusinessException) ex).getErrorCode())
-				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
 
 		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
 	}
 
 	@Test
@@ -982,6 +986,401 @@ class CreatePaymentServiceTest {
 		} finally {
 			executor.shutdownNow();
 		}
+	}
+
+	@Test
+	@DisplayName("동시 요청 대기 중 동일 키 결제가 CANCELED면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void failsWhenPeerPaymentBecomesCanceledDuringWait() {
+		Payment existing = readyPayment(UUID.fromString("13131313-1313-1313-1313-131313131313"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenThrow(new CheckoutSessionCreationInProgressException("in progress"));
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(canceledPayment(existing.getPaymentUuid(), IDEMPOTENCY, null)));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("멱등 키 UNIQUE 충돌 후 기존 결제가 FAILED면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void returnsRetryCodeWhenIdempotencyConflictFindsFailedPayment() {
+		Payment failed = failedPayment(
+				UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), IDEMPOTENCY);
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY))
+				.thenReturn(Optional.empty())
+				.thenReturn(Optional.of(failed));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		org.mockito.Mockito.doThrow(new IdempotencyKeyConflictException("duplicate key"))
+				.when(paymentRepositoryPort)
+				.insert(any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("멱등 키 UNIQUE 충돌 후 기존 결제가 CANCELED면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void returnsRetryCodeWhenIdempotencyConflictFindsCanceledPayment() {
+		Payment canceled = canceledPayment(
+				UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), IDEMPOTENCY, "cs_old");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY))
+				.thenReturn(Optional.empty())
+				.thenReturn(Optional.of(canceled));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		org.mockito.Mockito.doThrow(new IdempotencyKeyConflictException("duplicate key"))
+				.when(paymentRepositoryPort)
+				.insert(any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+	}
+
+	@Test
+	@DisplayName("활성 결제 충돌 복구에서 동일 키 결제가 FAILED면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void returnsRetryCodeWhenActiveConflictFindsFailedPayment() {
+		Payment failed = failedPayment(
+				UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), IDEMPOTENCY);
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY))
+				.thenReturn(Optional.empty())
+				.thenReturn(Optional.of(failed));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		org.mockito.Mockito.doThrow(new ActivePaymentExistsException("active"))
+				.when(paymentRepositoryPort)
+				.insert(any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+	}
+
+	@Test
+	@DisplayName("Session 연결 직전 결제가 FAILED로 확정되면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void returnsRetryCodeWhenAttachFindsFailedPayment() {
+		Payment existing = readyPayment(UUID.fromString("14141414-1414-1414-1414-141414141414"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_late", "https://checkout.stripe.com/c/pay/cs_late", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(failedPayment(existing.getPaymentUuid(), IDEMPOTENCY)));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("동시 갱신 이후 기존 결제가 FAILED면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void returnsRetryCodeAfterConcurrentUpdateFindsFailedPayment() {
+		Payment existing = readyPayment(UUID.fromString("15151515-1515-1515-1515-151515151515"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_cas", "https://checkout.stripe.com/c/pay/cs_cas", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(readyPayment(existing.getPaymentUuid())));
+		org.mockito.Mockito.doThrow(new ConcurrentPaymentUpdateException("cas"))
+				.when(paymentRepositoryPort)
+				.update(any(), any());
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(failedPayment(existing.getPaymentUuid(), IDEMPOTENCY)));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+	}
+
+	@Test
+	@DisplayName("동시 갱신 이후 종료 상태가 저장되지 않았으면 기존 동시성 예외를 유지한다")
+	void keepsConcurrentUpdateWhenTerminalStateWasNotSaved() {
+		Payment existing = readyPayment(UUID.fromString("16161616-1616-1616-1616-161616161616"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_cas", "https://checkout.stripe.com/c/pay/cs_cas", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(readyPayment(existing.getPaymentUuid())));
+		org.mockito.Mockito.doThrow(new ConcurrentPaymentUpdateException("cas"))
+				.when(paymentRepositoryPort)
+				.update(any(), any());
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(readyPayment(existing.getPaymentUuid())));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(ConcurrentPaymentUpdateException.class);
+	}
+
+	@Test
+	@DisplayName("Session 복구 후 재조회 결과가 CANCELED면 PAYMENT_RETRY_WITH_NEW_KEY다")
+	void returnsRetryCodeWhenRefreshedPaymentIsCanceled() {
+		Payment existing = processingPaymentWithSession();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(stripeCheckoutPort.retrieveCheckoutSession("cs_test_1"))
+				.thenReturn(Optional.of(new CheckoutSessionResult(
+						"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null)));
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(canceledPayment(
+						existing.getPaymentUuid(), IDEMPOTENCY, "cs_test_1")));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("4905 이후 신규 멱등 키로는 기존 검증을 거쳐 결제를 생성한다")
+	void createsPaymentWithNewKeyAfterRetrySignal() {
+		Payment failed = failedPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "old-failed-idem");
+		when(paymentRepositoryPort.findByIdempotencyKey("old-failed-idem"))
+				.thenReturn(Optional.of(failed));
+
+		CreatePaymentCommand sameKey = new CreatePaymentCommand(
+				BUYER,
+				INTERNAL_TOKEN,
+				"old-failed-idem",
+				TRADE,
+				PaymentMethod.CARD,
+				"PAYMENT",
+				"2026-01",
+				true);
+		assertThatThrownBy(() -> service.createPayment(sameKey))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of(failed));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_retry", "https://checkout.stripe.com/c/pay/cs_retry", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> Optional.of(readyPayment(invocation.getArgument(0))));
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_retry", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+
+		CreatePaymentResult result = service.createPayment(command());
+
+		assertThat(result.reused()).isFalse();
+		assertThat(result.checkoutUrl()).contains("cs_retry");
+		verify(paymentRepositoryPort).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("불확실 실패로 READY가 유지된 동일 키 재요청은 Session을 복구한다")
+	void recoversReadyPaymentAfterUncertainFailure() {
+		Payment existing = readyPayment(UUID.fromString("17171717-1717-1717-1717-171717171717"));
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_recover", "https://checkout.stripe.com/c/pay/cs_recover", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(existing));
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(existing.getPaymentUuid());
+					payment.attachCheckoutSession("cs_recover", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+
+		CreatePaymentResult result = service.createPayment(command());
+
+		assertThat(result.reused()).isTrue();
+		assertThat(result.checkoutUrl()).contains("cs_recover");
+		verify(stripeCheckoutPort).createCheckoutSession(any());
+	}
+
+	@Test
+	@DisplayName("다른 구매자의 동일 키 FAILED 재요청은 기존 접근 거부를 유지한다")
+	void rejectsOtherBuyerRetryOnFailedPayment() {
+		Payment failed = Payment.restore(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+				TRADE,
+				UUID.fromString("99999999-9999-9999-9999-999999999999"),
+				PRODUCT,
+				Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"Nike Dunk Low",
+				"PAYMENT",
+				"2026-01",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				IDEMPOTENCY,
+				PaymentStatus.FAILED,
+				null,
+				null,
+				null,
+				null,
+				Instant.parse("2026-01-01T01:00:00Z"),
+				null,
+				"parameter_invalid",
+				"Invalid success_url");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(failed));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(com.spark.backend_payment.domain.exception.PaymentAccessDeniedException.class);
+
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("종료 상태여도 동일 키 요청 데이터가 다르면 IDEMPOTENCY_KEY_CONFLICT다")
+	void rejectsMismatchedPayloadOnEndedPayment() {
+		Payment failed = failedPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), IDEMPOTENCY);
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(failed));
+
+		CreatePaymentCommand otherTrade = new CreatePaymentCommand(
+				BUYER,
+				INTERNAL_TOKEN,
+				IDEMPOTENCY,
+				UUID.randomUUID(),
+				PaymentMethod.CARD,
+				"PAYMENT",
+				"2026-01",
+				true);
+
+		assertThatThrownBy(() -> service.createPayment(otherTrade))
+				.isInstanceOf(IdempotencyKeyConflictException.class);
+	}
+
+	@Test
+	@DisplayName("SUCCEEDED 상태의 동일 키 재요청은 ACTIVE_PAYMENT_EXISTS를 유지한다")
+	void rejectsSucceededSameKeyRetry() {
+		Payment succeeded = restoredPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+				IDEMPOTENCY,
+				PaymentStatus.SUCCEEDED,
+				"cs_test_1");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(succeeded));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.ACTIVE_PAYMENT_EXISTS);
+	}
+
+	@Test
+	@DisplayName("REFUNDED 상태의 동일 키 재요청은 ACTIVE_PAYMENT_EXISTS를 유지한다")
+	void rejectsRefundedSameKeyRetry() {
+		Payment refunded = restoredPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+				IDEMPOTENCY,
+				PaymentStatus.REFUNDED,
+				"cs_test_1");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(refunded));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.ACTIVE_PAYMENT_EXISTS);
+	}
+
+	@Test
+	@DisplayName("신규 키 재시도 시 다른 활성 결제가 있으면 ACTIVE_PAYMENT_EXISTS를 유지한다")
+	void keepsActivePaymentGuardOnNewKeyRetry() {
+		Payment failed = failedPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "old-failed-idem");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE))
+				.thenReturn(List.of(failed, processingPaymentWithSession("other-active-key")));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(ActivePaymentExistsException.class);
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("신규 키 재시도 시 SUCCEEDED 결제가 있으면 신규 생성을 제한한다")
+	void keepsSucceededBlockOnNewKeyRetry() {
+		Payment succeeded = restoredPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+				"old-succeeded",
+				PaymentStatus.SUCCEEDED,
+				"cs_test_1");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of(succeeded));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(ActivePaymentExistsException.class);
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+	}
+
+	private static Payment restoredPayment(
+			UUID paymentUuid, String idempotencyKey, PaymentStatus status, String sessionId) {
+		return Payment.restore(
+				paymentUuid,
+				TRADE,
+				BUYER,
+				PRODUCT,
+				Money.of(new BigDecimal("125.00"), CurrencyCode.USD),
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"Nike Dunk Low",
+				"PAYMENT",
+				"2026-01",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				idempotencyKey,
+				status,
+				sessionId,
+				null,
+				null,
+				status == PaymentStatus.SUCCEEDED || status == PaymentStatus.REFUNDED
+						? Instant.parse("2026-01-01T01:00:00Z")
+						: null,
+				null,
+				null,
+				null,
+				null);
 	}
 
 	private static Payment copyPayment(Payment source) {
