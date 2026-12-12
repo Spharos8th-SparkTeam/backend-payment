@@ -77,6 +77,25 @@ Issue: [#21](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/21)
 - 구매 서비스의 거래 종료·재구매 정책은 연동 작업에서 최종 확정한다
 - 현재 중복 결제 방지 로직 및 상태 전이 정책은 변경하지 않는다
 
+## 환불 상세 조회
+
+`GET /api/v1/payments/{paymentUuid}/refund`
+
+- Header: `X-Member-UUID` (필수)
+- 성공: HTTP 200, `ApiResponse<{ refundUuid, paymentUuid, refundAmount, currencyCode, refundStatus, reason, requestedAt, refundedAt }>`
+- 구매자 본인만 조회 (`LoginMember` + `verifyBuyer`). 권한 검증 이후 환불 정보를 조회한다
+- Stripe API 호출 및 상태 변경 없음. 읽기 전용 트랜잭션
+- 해당 결제의 환불 중 `createdAt`이 가장 늦은 1건을 반환한다. 동률이면 `refundUuid` 문자열 내림차순
+- `READY`, `PROCESSING`, `SUCCEEDED`, `FAILED` 모두 조회 가능. 이전 성공보다 더 최근 실패·처리 중 요청을 우선한다
+- `reason` ← 구매자가 입력한 환불 요청 사유
+- `refundAmount` ← `amount`, `requestedAt` ← `createdAt`
+- `refundedAt` ← `SUCCEEDED` 상태의 `completedAt`, 그 외 `null` (사후 실패 복구 포함)
+- `failureReason`, `providerRefundId`, `idempotencyKey`는 응답에서 제외
+- 결제 없음 또는 환불 없음: 404 `NOT_FOUND`
+- 다른 구매자: 403 `PAYMENT_ACCESS_DENIED`
+- 결제 상세 조회의 5년 조회 제한은 적용하지 않는다
+- 전체 환불 이력 조회 API는 제공하지 않는다
+
 ## 장기간 READY 환불 운영 복구 절차
 
 Stripe 응답 유실·Webhook 미수신으로 `provider_refund_id`가 NULL인 `READY` 환불이 24시간 이상 남을 수 있다. **자동 복구 배치·관리자 복구 API는 현재 없다.** 아래는 운영자 수동 확인 절차다.
@@ -149,7 +168,7 @@ WHERE payment_uuid = '<payment_uuid>';
 
 - 구매 서비스 연동 및 구매 상태 검증
 - 부분 환불
-- 환불 상세 조회 API
+- 전체 환불 이력 조회 API
 - Outbox
 - 배치 기반 정합성 복구
 - 관리자 복구 API
