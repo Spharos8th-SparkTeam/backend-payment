@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불까지 구현된 상태다. 구매 서비스 거래 상태·환불 가능 여부 검증 및 환불 결과 연동, Outbox는 후속이다. 해당 연동이 완료되기 전까지 운영 배포 및 실제 사용자 대상 환불 기능 제공은 보류한다.
+현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불·환불 상세 조회까지 구현된 상태다. 구매 서비스 거래 상태·환불 가능 여부 검증 및 환불 결과 연동, Outbox는 후속이다. 해당 연동이 완료되기 전까지 운영 배포 및 실제 사용자 대상 환불 기능 제공은 보류한다.
 
 ## 주요 기능
 
@@ -15,6 +15,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - 결제 상세 조회 API (`GET /api/v1/payments/{paymentUuid}`)
 - 결제 취소 API (`POST /api/v1/payments/{paymentUuid}/cancel`)
 - 결제 환불 API (`POST /api/v1/payments/{paymentUuid}/refund`, 전액 환불)
+- 결제 환불 상세 조회 API (`GET /api/v1/payments/{paymentUuid}/refund`)
 - Stripe 웹훅 API (`POST /api/v1/payments/webhooks/stripe`, Gateway 사용자 인증 예외 경로)
 - 구매 서비스 거래 조회 (OpenFeign)
 - 도메인 예외 → HTTP 응답 매핑
@@ -243,6 +244,21 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 - 성공 이후 Stripe 실제 실패(재조회 확정) 시 환불 FAILED·결제 SUCCEEDED 복구. 분쟁 실패는 신규 환불 제한
 - 상세 정책: `docs/payment-refund.md`
 
+## 결제 환불 상세 조회
+
+- Method / Path: `GET /api/v1/payments/{paymentUuid}/refund`
+- Header: `X-Member-UUID` (Gateway 인증)
+- 권한: 결제 구매자 본인만. 불일치 시 HTTP 403 (`PAYMENT_ACCESS_DENIED`)
+- 조회: Stripe API를 호출하지 않고 내부 DB만 읽는다. 상태 변경 없음
+- 대상: 해당 결제의 가장 최근 환불 요청 1건. `createdAt` 내림차순, 동률이면 `refundUuid` 문자열 내림차순
+- 상태: `READY`, `PROCESSING`, `SUCCEEDED`, `FAILED` 모두 조회 가능
+- 성공: HTTP 200, `ApiResponse` + `{ refundUuid, paymentUuid, refundAmount, currencyCode, refundStatus, reason, requestedAt, refundedAt }`
+- `reason`은 구매자가 입력한 환불 요청 사유. `refundedAt`은 `SUCCEEDED`의 `completedAt`, 그 외 `null`
+- `failureReason`, `providerRefundId`, `idempotencyKey`는 응답에 포함하지 않는다
+- 결제 없음 또는 환불 없음: HTTP 404 (`NOT_FOUND`)
+- 결제 상세 조회의 5년 조회 제한은 적용하지 않는다
+- 상세 정책: `docs/payment-refund.md`
+
 ## 영속성 테스트
 
 1. `payment_test`에 공식 SQL을 적용한다.
@@ -294,6 +310,16 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 ./gradlew test --tests com.spark.backend_payment.application.service.HandleStripeWebhookServiceTest
 ./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
 ./gradlew test --tests com.spark.backend_payment.domain.model.PaymentRefundTest
+```
+
+## 결제 환불 상세 조회 테스트
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.GetRefundDetailServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
+./gradlew test --tests com.spark.backend_payment.application.service.GetPaymentDetailServiceTest
+./gradlew test --tests com.spark.backend_payment.application.service.RefundPaymentServiceTest
+./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
 ```
 
 ## 검증

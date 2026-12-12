@@ -20,7 +20,9 @@ import com.spark.backend_payment.application.port.in.CreatePaymentResult;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase;
 import com.spark.backend_payment.application.port.in.CreatePaymentUseCase.CreatePaymentCommand;
 import com.spark.backend_payment.application.port.in.GetPaymentDetailUseCase;
+import com.spark.backend_payment.application.port.in.GetRefundDetailUseCase;
 import com.spark.backend_payment.application.port.in.PaymentDetailResult;
+import com.spark.backend_payment.application.port.in.RefundDetailResult;
 import com.spark.backend_payment.application.port.in.RefundPaymentResult;
 import com.spark.backend_payment.application.port.in.RefundPaymentUseCase;
 import com.spark.backend_payment.common.error.BusinessException;
@@ -87,6 +89,9 @@ class PaymentControllerTest {
 	private RefundPaymentUseCase refundPaymentUseCase;
 
 	@Mock
+	private GetRefundDetailUseCase getRefundDetailUseCase;
+
+	@Mock
 	private LoginMember loginMember;
 
 	private MockMvc mockMvc;
@@ -101,6 +106,7 @@ class PaymentControllerTest {
 								createPaymentUseCase,
 								cancelPaymentUseCase,
 								refundPaymentUseCase,
+								getRefundDetailUseCase,
 								loginMember))
 				.setControllerAdvice(new GlobalExceptionHandler(), new PaymentDomainExceptionHandler())
 				.setValidator(validator)
@@ -390,6 +396,72 @@ class PaymentControllerTest {
 	}
 
 	@Test
+	@DisplayName("정상 인증 후 ApiResponse로 환불 상세를 반환한다")
+	void returnsWrappedRefundDetail() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(getRefundDetailUseCase.getRefundDetail(PAYMENT_UUID, MEMBER_UUID))
+				.thenReturn(sampleRefundDetailResult());
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.success").value(true))
+				.andExpect(jsonPath("$.timestamp").value(matchesPattern(TIMESTAMP_PATTERN)))
+				.andExpect(jsonPath("$.data.refundUuid").value(REFUND_UUID.toString()))
+				.andExpect(jsonPath("$.data.paymentUuid").value(PAYMENT_UUID.toString()))
+				.andExpect(jsonPath("$.data.refundAmount").value(25.00))
+				.andExpect(jsonPath("$.data.currencyCode").value("USD"))
+				.andExpect(jsonPath("$.data.refundStatus").value("SUCCEEDED"))
+				.andExpect(jsonPath("$.data.reason").value("단순 변심"))
+				.andExpect(jsonPath("$.data.requestedAt").exists())
+				.andExpect(jsonPath("$.data.refundedAt").exists())
+				.andExpect(jsonPath("$.data.failureReason").doesNotExist())
+				.andExpect(jsonPath("$.data.providerRefundId").doesNotExist())
+				.andExpect(jsonPath("$.data.idempotencyKey").doesNotExist())
+				.andExpect(jsonPath("$.data.id").doesNotExist());
+	}
+
+	@Test
+	@DisplayName("환불 상세 조회 시 내부 인증 실패는 UseCase를 호출하지 않는다")
+	void refundDetailUnauthorizedDoesNotCallUseCase() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID))
+				.thenThrow(new BusinessException(ErrorCode.UNAUTHORIZED));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isUnauthorized())
+				.andExpect(jsonPath("$.code").value(ErrorCode.UNAUTHORIZED.getCode()));
+
+		verify(getRefundDetailUseCase, never()).getRefundDetail(any(), any());
+	}
+
+	@Test
+	@DisplayName("존재하지 않는 환불은 NOT_FOUND를 반환한다")
+	void missingRefundDetailReturnsNotFound() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(getRefundDetailUseCase.getRefundDetail(PAYMENT_UUID, MEMBER_UUID))
+				.thenThrow(new BusinessException(ErrorCode.NOT_FOUND));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.code").value(ErrorCode.NOT_FOUND.getCode()));
+	}
+
+	@Test
+	@DisplayName("다른 회원 환불 조회는 PAYMENT_ACCESS_DENIED를 반환한다")
+	void refundDetailAccessDeniedReturnsForbidden() throws Exception {
+		when(loginMember.requireMatching(MEMBER_UUID)).thenReturn(MEMBER_UUID);
+		when(getRefundDetailUseCase.getRefundDetail(PAYMENT_UUID, MEMBER_UUID))
+				.thenThrow(new PaymentAccessDeniedException("denied"));
+
+		mockMvc.perform(get("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
+						.header(LoginMember.MEMBER_UUID_HEADER, MEMBER_UUID.toString()))
+				.andExpect(status().isForbidden())
+				.andExpect(jsonPath("$.code").value(ErrorCode.PAYMENT_ACCESS_DENIED.getCode()));
+	}
+
+	@Test
 	@DisplayName("환불 reason 누락은 400을 반환한다")
 	void refundMissingReasonReturnsBadRequest() throws Exception {
 		mockMvc.perform(post("/api/v1/payments/{paymentUuid}/refund", PAYMENT_UUID)
@@ -451,6 +523,18 @@ class PaymentControllerTest {
 				"PROCESSING",
 				"https://checkout.stripe.com/c/pay/cs_test_1",
 				reused);
+	}
+
+	private static RefundDetailResult sampleRefundDetailResult() {
+		return new RefundDetailResult(
+				REFUND_UUID,
+				PAYMENT_UUID,
+				new BigDecimal("25.00"),
+				"USD",
+				"SUCCEEDED",
+				"단순 변심",
+				Instant.parse("2026-01-01T02:00:00Z"),
+				Instant.parse("2026-01-01T02:01:00Z"));
 	}
 
 	private static PaymentDetailResult sampleResult() {
