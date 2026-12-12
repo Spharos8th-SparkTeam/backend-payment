@@ -128,9 +128,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		Payment refreshed = paymentRepositoryPort
 				.findByPaymentUuid(existing.getPaymentUuid())
 				.orElse(existing);
-		if (isEndedForRetry(refreshed)) {
-			throwRetryWithNewKeyIfEnded(refreshed, command);
-		}
+		throwIfEndedForRetry(refreshed, command);
 		return toResult(refreshed, session.checkoutUrl(), true);
 	}
 
@@ -310,9 +308,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 					|| current.getStatus() == PaymentStatus.REFUNDED) {
 				throw new BusinessException(ErrorCode.ACTIVE_PAYMENT_EXISTS);
 			}
-			if (isEndedForRetry(current)) {
-				throwRetryWithNewKeyIfEnded(current, command);
-			}
+			throwIfEndedForRetry(current, command);
 
 			if (current.getProviderSessionId() != null) {
 				return requireOpenCheckoutSession(current);
@@ -435,9 +431,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				Payment current = paymentRepositoryPort
 						.findByPaymentUuidForUpdate(paymentUuid)
 						.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
-				if (isEndedForRetry(current)) {
-					throwRetryWithNewKeyIfEnded(current, command);
-				}
+				throwIfEndedForRetry(current, command);
 				PaymentStatusChange change =
 						current.attachCheckoutSession(sessionId, PaymentChangeSource.SYSTEM).orElse(null);
 				if (change != null) {
@@ -446,8 +440,8 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			});
 		} catch (ConcurrentPaymentUpdateException concurrent) {
 			Payment latest = paymentRepositoryPort.findByPaymentUuid(paymentUuid).orElse(null);
-			if (latest != null && isEndedForRetry(latest)) {
-				throwRetryWithNewKeyIfEnded(latest, command);
+			if (latest != null) {
+				throwIfEndedForRetry(latest, command);
 			}
 			throw concurrent;
 		}

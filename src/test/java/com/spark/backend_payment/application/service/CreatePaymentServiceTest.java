@@ -36,6 +36,7 @@ import com.spark.backend_payment.domain.model.PaymentStatus;
 import com.spark.backend_payment.domain.model.PaymentStatusChange;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -1335,6 +1336,32 @@ class CreatePaymentServiceTest {
 		assertThatThrownBy(() -> service.createPayment(command()))
 				.isInstanceOf(ActivePaymentExistsException.class);
 		verify(paymentRepositoryPort, never()).insert(any(), any());
+	}
+
+	@Test
+	@DisplayName("신규 키 요청은 결제 완료 거래면 활성 결제 조회 전에 TRADE_NOT_PAYABLE이다")
+	void prefersTradeNotPayableOverActivePaymentOnNewKey() {
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(new TradeSnapshot(
+						TRADE,
+						BUYER,
+						PRODUCT,
+						"Nike Dunk Low",
+						new BigDecimal("120.00"),
+						new BigDecimal("5.00"),
+						"AWAITING_PAYMENT",
+						"PENDING",
+						LocalDateTime.parse("2026-01-01T00:00:00"))));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.TRADE_NOT_PAYABLE);
+
+		verify(paymentRepositoryPort, never()).findByTradeUuid(any());
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
 	}
 
 	@Test
