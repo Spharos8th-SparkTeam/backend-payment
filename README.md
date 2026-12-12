@@ -196,6 +196,54 @@ mysql -h <dev-host> -u <user> -p payment < docs/database/payment-alter-checkout-
 
 Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout Session 관련 코드가 포함된 빌드를 배포하기 **전에** 기존 DB에 `payment-alter-checkout-session.sql`을 적용한다. 신규 DB는 배포 전에 `payment-current.sql`을 적용한다.
 
+## 결제 요청 및 재시도
+
+- Method / Path: `POST /api/v1/payments`
+- Header: `X-Member-UUID`, `X-Internal-Token`, `Idempotency-Key`
+- 동일 멱등 키에 연결된 결제가 `FAILED` 또는 `CANCELED`이면 HTTP 409 (`PAYMENT_RETRY_WITH_NEW_KEY`, `4905`)를 반환한다. 메시지는 `종료된 결제입니다. 새로운 멱등 키로 다시 시도해 주세요.` 이다.
+- `4905`는 기존 멱등 키의 결제가 종료되어 **새 멱등 키를 사용할 수 있다**는 의미이며, 신규 결제 성공을 보장하지 않는다.
+- 신규 키 요청에도 기존 거래 상태 검증, 구매자 검증, 활성 결제 중복 방지가 그대로 적용된다.
+- 동일 키 + `FAILED`/`CANCELED`: 409 / 4905
+- 동일 키 + `SUCCEEDED`/`REFUNDED`: 409 / 4902 (`ACTIVE_PAYMENT_EXISTS`)
+- 신규 키 + 거래 상태 검증 실패: 409 / 4903 (`TRADE_NOT_PAYABLE`). 신규 키 요청은 거래 상태 검증을 기존 활성 결제 조회보다 먼저 수행하므로, 이미 결제가 완료되어 `paidAt`이 설정된 거래 등에서는 4903이 먼저 반환될 수 있다.
+- 신규 키 + 거래 상태 검증 통과 후 활성 결제 존재: 409 / 4902 (`ACTIVE_PAYMENT_EXISTS`)
+- Stripe Session 생성 확정 실패의 최초 응답은 HTTP 502 (`BAD_GATEWAY`, `5200`)이다. 이때 결제는 `FAILED`로 전이되고 활성 슬롯이 해제된다.
+- 502를 받은 클라이언트는 기존 멱등 키를 유지한 채 같은 키로 재요청한다. 종료 상태가 확인되면 `4905`를 통해 신규 키 사용 가능 여부를 판단한다.
+- 최초 502 응답에서는 `paymentUuid`를 받지 못할 수 있다. 이 경우에도 동일 키 재요청의 `4905`로 신규 키 사용 가능 여부를 판단할 수 있다.
+- Session 생성 여부가 불확실하면 결제는 `READY`와 기존 멱등 키를 유지한다. 이 상태의 동일 키 재요청은 기존 Session 복구 정책을 따르며 `4905`를 반환하지 않는다.
+- 다른 사유의 상태 오류는 기존 HTTP 409 (`INVALID_PAYMENT_STATE`, `4900`)를 유지한다.
+- 동일 키 요청 데이터 불일치는 HTTP 409 (`IDEMPOTENCY_KEY_CONFLICT`, `4901`)이다. 종료 상태여도 요청 데이터가 다르면 `4901`을 반환한다.
+- 다른 구매자의 동일 키 요청은 기존 HTTP 403을 유지한다.
+- `CHECKOUT_SESSION_UNAVAILABLE`(`4904`)의 의미는 변경하지 않는다. 만료 Session을 확인한 현재 요청은 `4904`를 반환하고, 이후 동일 키 재요청에서 종료 상태가 확인되면 `4905`를 반환한다.
+- `SUCCEEDED` / `REFUNDED` 상태의 동일 키 재요청은 기존 `ACTIVE_PAYMENT_EXISTS`(`4902`)를 유지한다. 신규 키 요청의 `SUCCEEDED`/`REFUNDED` 제한은 거래 상태 검증을 통과한 뒤에만 4902로 반환된다.
+- 종료된 결제의 원장과 상태 변경 이력은 `4905` 응답 시에도 변경하지 않는다.
+
+### 프론트 연동 정책
+
+| 응답 | 처리 정책 |
+|---|---|
+| 502 / 5200 | 기존 멱등 키 유지 |
+| 409 / 4900 | 기존 상태 오류 처리 |
+| 409 / 4901 | 동일 키 요청 데이터 충돌 처리 |
+| 409 / 4902 | 활성 결제 존재 처리 |
+| 409 / 4904 | 기존 Session 사용 불가 정책 유지 |
+| 409 / 4905 | 신규 멱등 키 발급 가능 |
+
+502, 4900, 4902, 4904 응답 자체를 신규 멱등 키 교체 신호로 사용하지 않는다.
+
+### 결제 재시도 예시
+
+1. 최초 결제 요청: Idempotency-Key A
+2. Stripe Session 생성 확정 실패
+3. 결제 원장 FAILED 전이 및 502 / 5200 반환
+4. 동일 Idempotency-Key A로 재요청
+5. 409 / 4905 반환
+6. 신규 Idempotency-Key B 발급
+7. 신규 결제 요청
+8. 기존 거래 상태 및 중복 결제 검증 통과 시 신규 결제 생성
+
+상세 정책: `docs/stripe-checkout-sessions.md`
+
 ## 결제 상세 조회
 
 - Method / Path: `GET /api/v1/payments/{paymentUuid}`
@@ -268,6 +316,15 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 ```bash
 ./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.PaymentPersistenceAdapterTest
 ./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.mapper
+```
+
+## 결제 요청 테스트
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.CreatePaymentServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.in.web.controller.PaymentControllerTest
+./gradlew test --tests com.spark.backend_payment.common.error.ErrorCodeTest
+./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
 ```
 
 ## 결제 상세 조회 테스트
