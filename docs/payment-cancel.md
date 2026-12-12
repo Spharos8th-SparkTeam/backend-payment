@@ -67,6 +67,6 @@ Session이 없다는 이유만으로 바로 `CANCELED`하지 않는다. Stripe�
 
 ## 제외
 
-환불 API, Outbox, DB 스키마 변경, 구매 서비스 결과 전달.
+환불 API, DB 스키마 변경, 구매 서비스 결과 전달. 승인 전 취소는 결제 이벤트를 발행하지 않는다.
 
 멱등 키 보존 기간이 지난 Session 미연결 READY의 관리자/배치 강제 해제, Stripe Search 기반 orphan Session 조회는 후속이다.

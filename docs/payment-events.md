@@ -1,0 +1,278 @@
+# 결제 이벤트 발행과 Transactional Outbox
+
+결제 성공과 환불 완료는 Kafka Topic `payment.events`로 전달한다. 전달 방식은 at-least-once이며, Consumer는 `eventId`로 중복을 제거한다.
+
+결제 DB의 `processed_event`는 이번 발행 경로에서 사용하지 않는다.
+
+## 이벤트 명세
+
+| 항목 | 값 |
+|---|---|
+| Topic | `payment.events` |
+| Message Key | `tradeUuid` |
+| Event Version | `1` |
+| 시간 형식 | UTC ISO 8601 |
+| 금액 | JSON number. `BigDecimal.toPlainString()` 기준 |
+
+발행 이벤트는 `PAYMENT_SUCCEEDED`, `PAYMENT_REFUNDED`만 사용한다.
+
+### PAYMENT_SUCCEEDED
+
+실제 결제 상태가 `PROCESSING`에서 `SUCCEEDED`로 전이된 경우에만 기록한다.
+
+- `aggregate_type`: `PAYMENT`
+- `aggregate_uuid`: `paymentUuid`
+- `partition_key`: `tradeUuid`
+- `dedupe_key`: `PAYMENT_SUCCEEDED:{paymentUuid}`
+- `occurredAt`: `approvedAt`
+
+```json
+{
+  "eventId": "11111111-1111-1111-1111-111111111111",
+  "eventType": "PAYMENT_SUCCEEDED",
+  "eventVersion": 1,
+  "occurredAt": "2026-01-01T00:00:00Z",
+  "data": {
+    "paymentUuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "tradeUuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    "buyerUuid": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+    "productUuid": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+    "amount": 25.00,
+    "currencyCode": "USD",
+    "methodCode": "CARD",
+    "status": "SUCCEEDED",
+    "approvedAt": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+### PAYMENT_REFUNDED
+
+환불 API가 Stripe `succeeded`를 즉시 확정한 경우와, 환불 웹훅이 성공을 확정한 경우 모두 기록한다. 결제 상태가 실제로 `REFUNDED`로 전이된 경우에만 기록한다.
+
+- `dedupe_key`: `PAYMENT_REFUNDED:{refundUuid}`
+- `occurredAt`: 환불 `completedAt`
+- `data.status`: `REFUNDED`
+
+```json
+{
+  "eventId": "22222222-2222-2222-2222-222222222222",
+  "eventType": "PAYMENT_REFUNDED",
+  "eventVersion": 1,
+  "occurredAt": "2026-01-02T03:04:05Z",
+  "data": {
+    "paymentUuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "refundUuid": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+    "tradeUuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    "buyerUuid": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+    "productUuid": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+    "amount": 25.00,
+    "refundAmount": 25.00,
+    "currencyCode": "USD",
+    "status": "REFUNDED",
+    "refundedAt": "2026-01-02T03:04:05Z"
+  }
+}
+```
+
+재발행은 최초 `eventId`와 payload를 유지한다.
+
+## Outbox 동작
+
+상태 변경, `payment_status_log`, `outbox_event` 저장은 같은 로컬 트랜잭션에서 처리한다. Outbox 저장이 실패하면 상태 변경과 이력도 함께 롤백된다.
+
+Kafka 발행은 해당 트랜잭션이 커밋된 뒤 Scheduler가 수행한다.
+
+- 상태: `PENDING`, `PUBLISHING`, `PUBLISHED`, `FAILED`
+- Scheduler: `fixedDelay` 2초
+- 한 번의 실행에서 최대 50건을 한 건씩 처리한다. 선점할 이벤트가 없으면 즉시 종료한다.
+- 선점은 `SELECT ... FOR UPDATE SKIP LOCKED`로 수행한다.
+- 선점 트랜잭션을 커밋한 뒤 Kafka를 호출한다. Kafka 호출 중에는 DB 트랜잭션과 Row Lock을 유지하지 않는다.
+- 실제 Broker ACK와 RecordMetadata를 확인한 뒤에만 `PUBLISHED`로 바꾼다.
+- 같은 `partition_key`에서 앞선 이벤트가 `PUBLISHED`가 아니면 후속 이벤트를 선점하지 않는다. `FAILED`도 후속 발행을 막는다.
+
+### Claim Token과 Lease
+
+- `claimed_by`는 발행 프로세스 식별자, `claim_token`은 선점마다 새로 만드는 UUID다.
+- Lease는 45초다.
+- 발행 결과 반영은 상태가 `PUBLISHING`이고, `claim_token`이 현재 값과 같으며, Lease가 아직 만료되지 않은 경우에만 적용한다.
+- 이전 선점의 늦은 성공·실패 결과는 새 선점 상태를 바꾸지 않는다.
+
+### 재시도
+
+- 최초 발행 실패와 Lease 만료 복구를 `retry_count`에 합산한다.
+- 합산 10회에 도달하면 `FAILED`로 둔다.
+- Lease 만료 복구로 `retry_count`가 10이 되면 Kafka를 다시 호출하지 않고 `FAILED`로 둔다.
+- 재시도 대기 시간은 `min(2^retry_count, 300)`초다. 최대 대기는 5분이다.
+- 관리자 재처리 API는 제공하지 않는다.
+
+Kafka Producer 설정:
+
+| 항목 | 값 |
+|---|---|
+| acks | all |
+| enable.idempotence | true |
+| max.block.ms | 3000 |
+| request.timeout.ms | 10000 |
+| delivery.timeout.ms | 20000 |
+| ACK 대기 | 22초 |
+| Lease | 45초 |
+
+## 환경변수
+
+| 이름 | 용도 |
+|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | Kafka Broker 주소. Local은 `.env`에 실제 확인된 주소를 넣는다. |
+
+Prod 배포는 GitHub Secret `PROD_KAFKA_BOOTSTRAP_SERVERS`를 컨테이너 환경변수 `KAFKA_BOOTSTRAP_SERVERS`로 전달한다. 주소는 소스와 YAML에 적지 않는다.
+
+Dev Kafka 주소와 `DEV_KAFKA_BOOTSTRAP_SERVERS`는 아직 준비되지 않았다. Dev 설정이 끝나기 전에는 Kafka 연결이 필요한 이 버전을 Dev에 배포하지 않는다.
+
+`backend-config`의 결제 Kafka 설정은 별도 저장소 작업이다. Config Server가 `spring.kafka.bootstrap-servers=${KAFKA_BOOTSTRAP_SERVERS}`를 내려주기 전까지는 결제 서비스의 `application.yml`이 같은 환경변수를 참조한다.
+
+## Kafka 장애 대응
+
+- Broker 장애나 ACK 실패는 결제·환불 상태를 되돌리지 않는다. 이벤트는 `PENDING`으로 돌아가 재시도된다.
+- 10회 실패 후 `FAILED`가 되면 같은 거래의 후속 이벤트도 발행되지 않는다.
+- `last_error`로 원인을 확인한 뒤 아래 운영 재처리 절차를 사용한다.
+- Lease가 만료된 `PUBLISHING` 이벤트는 다음 선점에서 복구된다.
+
+## 운영 재처리
+
+대상 이벤트를 확인한다.
+
+```sql
+SELECT id, event_id, partition_key, event_type, status, retry_count, last_error, occurred_at
+FROM outbox_event
+WHERE status = 'FAILED'
+ORDER BY id;
+```
+
+같은 거래의 선행 `FAILED` 이벤트를 먼저 재처리한다. `event_id`와 `payload`는 변경하지 않는다.
+
+```sql
+UPDATE outbox_event
+SET status = 'PENDING',
+    retry_count = 0,
+    next_retry_at = NULL,
+    last_error = NULL,
+    published_at = NULL,
+    claimed_by = NULL,
+    claim_token = NULL,
+    claimed_until = NULL
+WHERE event_id = '재처리할-event-id'
+  AND status = 'FAILED'
+  AND published_at IS NULL;
+```
+
+Scheduler가 다시 선점하면 기존 `eventId`와 payload로 발행한다. 선행 이벤트가 `PUBLISHED`가 된 뒤에 후속 이벤트가 발행된다.
+
+## 스키마 적용
+
+SQL은 사용자가 직접 실행한다. 기존 결제 데이터에 대한 소급 이벤트는 만들지 않는다.
+
+MySQL 버전 확인:
+
+```sql
+SELECT VERSION();
+```
+
+`SELECT ... FOR UPDATE SKIP LOCKED`를 사용하므로 MySQL 8.0.1 이상이 필요하다.
+
+현재 결제 DB에는 `outbox_event`와 `processed_event`가 없다. 기존 테이블이 있는 DB에 `payment-current.sql` 전체를 다시 실행하지 말고, 아래 두 테이블만 생성한다.
+
+```sql
+CREATE TABLE outbox_event (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `event_id` CHAR(36) NOT NULL,
+    `aggregate_type` VARCHAR(40) NOT NULL,
+    `aggregate_uuid` CHAR(36) NOT NULL,
+    `partition_key` CHAR(36) NOT NULL,
+    `event_type` VARCHAR(80) NOT NULL,
+    `dedupe_key` VARCHAR(120) NOT NULL,
+    `payload` JSON NOT NULL,
+    `occurred_at` DATETIME(6) NOT NULL,
+    `published_at` DATETIME(6) NULL,
+    `status` VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    `retry_count` INT NOT NULL DEFAULT 0,
+    `next_retry_at` DATETIME(6) NULL,
+    `last_error` VARCHAR(500) NULL,
+    `claimed_by` VARCHAR(64) NULL,
+    `claim_token` CHAR(36) NULL,
+    `claimed_until` DATETIME(6) NULL,
+
+    PRIMARY KEY (id),
+
+    UNIQUE KEY uk_outbox_event (event_id),
+    UNIQUE KEY uk_outbox_dedupe (dedupe_key),
+
+    CONSTRAINT ck_outbox_status
+        CHECK (status IN ('PENDING', 'PUBLISHING', 'PUBLISHED', 'FAILED')),
+    CONSTRAINT ck_outbox_retry_count
+        CHECK (retry_count >= 0),
+    CONSTRAINT ck_outbox_aggregate_type
+        CHECK (aggregate_type = 'PAYMENT'),
+    CONSTRAINT ck_outbox_event_type
+        CHECK (event_type IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')),
+    CONSTRAINT ck_outbox_published_consistency
+        CHECK (
+            (status = 'PUBLISHED' AND published_at IS NOT NULL
+                AND claim_token IS NULL AND claimed_by IS NULL AND claimed_until IS NULL)
+            OR
+            (status = 'PUBLISHING' AND published_at IS NULL
+                AND claim_token IS NOT NULL AND claimed_by IS NOT NULL AND claimed_until IS NOT NULL)
+            OR
+            (status IN ('PENDING', 'FAILED') AND published_at IS NULL
+                AND claim_token IS NULL AND claimed_by IS NULL AND claimed_until IS NULL)
+        ),
+
+    KEY ix_outbox_claim (status, next_retry_at, claimed_until, id),
+    KEY ix_outbox_partition_order (partition_key, id, status)
+) COMMENT='결제 성공, 환불 완료 아웃박스';
+
+CREATE TABLE processed_event (
+    `event_id` CHAR(36) NOT NULL,
+    `event_type` VARCHAR(80) NOT NULL,
+    `source_service` VARCHAR(40) NOT NULL,
+    `processed_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+
+    PRIMARY KEY (event_id)
+) COMMENT='거래 취소에 따른 결제 취소 이벤트의 멱등 키';
+```
+
+### payment_test
+
+`payment_test`는 `ddl-auto: validate`를 유지한다. 기존 `outbox_event`가 이전 구조이면 애플리케이션 기동과 DB 테스트가 스키마 불일치로 실패한다.
+
+테스트 DB의 기존 Outbox 행은 보존 대상이 아니다. `payment_test`에 접속한 뒤 다음을 실행한다.
+
+```sql
+DROP TABLE IF EXISTS outbox_event;
+```
+
+그다음 위 `CREATE TABLE outbox_event`를 실행한다. `processed_event`가 없으면 위 `CREATE TABLE processed_event`도 실행한다. `processed_event`가 이미 있으면 그대로 둔다.
+
+테이블을 비운 뒤 전체 스키마를 다시 만들 수 있는 테스트 DB라면, 기존 객체를 제거한 다음 `docs/database/payment-current.sql`을 `payment_test`에 적용해도 된다.
+
+## 로컬 확인 순서
+
+1. MySQL 버전과 `payment`, `payment_test` 스키마를 맞춘다.
+2. `.env`에 확인된 Local Broker 주소를 `KAFKA_BOOTSTRAP_SERVERS`로 넣는다.
+3. Topic `payment.events`를 준비한다.
+4. Config Server, Eureka, MySQL, Kafka를 기동한 뒤 결제 서비스를 실행한다.
+5. Checkout 결제 승인 후 `outbox_event`에 `PAYMENT_SUCCEEDED`가 생기는지 확인한다.
+6. Scheduler 발행 후 상태가 `PUBLISHED`인지, Consumer가 `tradeUuid` key로 수신하는지 확인한다.
+7. 환불 API 즉시 성공과 환불 웹훅 성공 각각에서 `PAYMENT_REFUNDED`가 한 번만 생기는지 확인한다.
+8. Broker를 중지한 뒤 이벤트가 `PENDING`으로 재시도되고, 결제 상태는 유지되는지 확인한다.
+
+## 운영 공개 전 남은 사항
+
+다음 정책은 구현하지 않았다. 운영 공개 전에 결정한다.
+
+- `CANCELED` 거래에서 결제가 성공한 경우의 처리
+- 환불 완료 이후 거래 phase 변경
+- 환불 완료 시각의 별도 저장
+- 환불 성공 이후 실패 정정 보정 이벤트
+- Consumer 상태 충돌 및 실패 이벤트 처리
+
+구매 서비스 Consumer와 구매 DB 스키마는 구매 서비스 담당 범위다.

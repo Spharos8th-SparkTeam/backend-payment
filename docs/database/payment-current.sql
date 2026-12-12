@@ -128,16 +128,48 @@ CREATE TABLE outbox_event (
     `event_id` CHAR(36) NOT NULL,
     `aggregate_type` VARCHAR(40) NOT NULL,
     `aggregate_uuid` CHAR(36) NOT NULL,
+    `partition_key` CHAR(36) NOT NULL,
     `event_type` VARCHAR(80) NOT NULL,
+    `dedupe_key` VARCHAR(120) NOT NULL,
     `payload` JSON NOT NULL,
     `occurred_at` DATETIME(6) NOT NULL,
     `published_at` DATETIME(6) NULL,
+    `status` VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    `retry_count` INT NOT NULL DEFAULT 0,
+    `next_retry_at` DATETIME(6) NULL,
+    `last_error` VARCHAR(500) NULL,
+    `claimed_by` VARCHAR(64) NULL,
+    `claim_token` CHAR(36) NULL,
+    `claimed_until` DATETIME(6) NULL,
 
     PRIMARY KEY (id),
 
     UNIQUE KEY uk_outbox_event (event_id),
-    KEY ix_outbox_unpublished (published_at, id)
-) COMMENT='결제 성공, 실패, 취소 아웃박스';
+    UNIQUE KEY uk_outbox_dedupe (dedupe_key),
+
+    CONSTRAINT ck_outbox_status
+        CHECK (status IN ('PENDING', 'PUBLISHING', 'PUBLISHED', 'FAILED')),
+    CONSTRAINT ck_outbox_retry_count
+        CHECK (retry_count >= 0),
+    CONSTRAINT ck_outbox_aggregate_type
+        CHECK (aggregate_type = 'PAYMENT'),
+    CONSTRAINT ck_outbox_event_type
+        CHECK (event_type IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')),
+    CONSTRAINT ck_outbox_published_consistency
+        CHECK (
+            (status = 'PUBLISHED' AND published_at IS NOT NULL
+                AND claim_token IS NULL AND claimed_by IS NULL AND claimed_until IS NULL)
+            OR
+            (status = 'PUBLISHING' AND published_at IS NULL
+                AND claim_token IS NOT NULL AND claimed_by IS NOT NULL AND claimed_until IS NOT NULL)
+            OR
+            (status IN ('PENDING', 'FAILED') AND published_at IS NULL
+                AND claim_token IS NULL AND claimed_by IS NULL AND claimed_until IS NULL)
+        ),
+
+    KEY ix_outbox_claim (status, next_retry_at, claimed_until, id),
+    KEY ix_outbox_partition_order (partition_key, id, status)
+) COMMENT='결제 성공, 환불 완료 아웃박스';
 
 -- 다른 서비스에서 수신한 이벤트의 중복 처리 방지
 CREATE TABLE processed_event (

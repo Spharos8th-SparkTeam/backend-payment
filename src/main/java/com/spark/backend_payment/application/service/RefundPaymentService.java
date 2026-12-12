@@ -58,6 +58,7 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 	private final StripeRefundPort stripeRefundPort;
 	private final StripeProperties stripeProperties;
 	private final TransactionTemplate transactionTemplate;
+	private final PaymentEventOutboxRecorder paymentEventOutboxRecorder;
 	private final Clock clock;
 
 	@Autowired
@@ -66,13 +67,15 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			PaymentRefundRepositoryPort paymentRefundRepositoryPort,
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
-			TransactionTemplate transactionTemplate) {
+			TransactionTemplate transactionTemplate,
+			PaymentEventOutboxRecorder paymentEventOutboxRecorder) {
 		this(
 				paymentRepositoryPort,
 				paymentRefundRepositoryPort,
 				stripeRefundPort,
 				stripeProperties,
 				transactionTemplate,
+				paymentEventOutboxRecorder,
 				Clock.systemUTC());
 	}
 
@@ -82,12 +85,14 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
 			TransactionTemplate transactionTemplate,
+			PaymentEventOutboxRecorder paymentEventOutboxRecorder,
 			Clock clock) {
 		this.paymentRepositoryPort = paymentRepositoryPort;
 		this.paymentRefundRepositoryPort = paymentRefundRepositoryPort;
 		this.stripeRefundPort = stripeRefundPort;
 		this.stripeProperties = stripeProperties;
 		this.transactionTemplate = transactionTemplate;
+		this.paymentEventOutboxRecorder = paymentEventOutboxRecorder;
 		this.clock = clock;
 	}
 
@@ -291,6 +296,7 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 							.orElse(null);
 					if (change != null) {
 						paymentRepositoryPort.update(payment, change);
+						paymentEventOutboxRecorder.recordPaymentRefunded(payment, refund);
 						log.info(
 								"결제 환불 반영. paymentUuid={}, refundUuid={}, from={}, to={}",
 								paymentUuid,

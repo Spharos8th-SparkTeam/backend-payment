@@ -149,13 +149,14 @@ jobs:
           STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY_PROD }}
           STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET_PROD }}
           STRIPE_ENVIRONMENT: prod
+          KAFKA_BOOTSTRAP_SERVERS: ${{ secrets.PROD_KAFKA_BOOTSTRAP_SERVERS }}
 
         with:
           host: ${{ secrets.HOST_EC2 }}
           username: ubuntu
           key: ${{ secrets.EC2_KEY }}
           port: 22
-          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET,STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_ENVIRONMENT
+          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET,STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_ENVIRONMENT,KAFKA_BOOTSTRAP_SERVERS
           script: |
             set -eu
 
@@ -170,6 +171,7 @@ jobs:
               STRIPE_SECRET_KEY \
               STRIPE_WEBHOOK_SECRET \
               STRIPE_ENVIRONMENT \
+              KAFKA_BOOTSTRAP_SERVERS \
             do
               value="$(printenv "$name" || true)"
 
@@ -209,6 +211,7 @@ jobs:
               -e STRIPE_SECRET_KEY="$STRIPE_SECRET_KEY" \
               -e STRIPE_WEBHOOK_SECRET="$STRIPE_WEBHOOK_SECRET" \
               -e STRIPE_ENVIRONMENT="$STRIPE_ENVIRONMENT" \
+              -e KAFKA_BOOTSTRAP_SERVERS="$KAFKA_BOOTSTRAP_SERVERS" \
               "$IMAGE"
 
             test "$(sudo docker inspect -f '{{.State.Running}}' backend-payment)" = true

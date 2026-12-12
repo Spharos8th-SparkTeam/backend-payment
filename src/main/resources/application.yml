@@ -8,3 +8,22 @@ spring:
       - optional:file:.env[.properties]
       - optional:file:./payment-home.local.yml
       - optional:configserver:${CONFIG_SERVER_URL:http://localhost:8888}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        "[enable.idempotence]": true
+        "[max.block.ms]": 3000
+        "[request.timeout.ms]": 10000
+        "[delivery.timeout.ms]": 20000
+
+payment:
+  events:
+    topic: payment.events
+    lease-seconds: 45
+    ack-timeout-seconds: 22
+    outbox:
+      scheduler-enabled: true

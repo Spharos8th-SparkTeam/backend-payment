@@ -62,6 +62,7 @@ public class HandleStripeWebhookService implements HandleStripeWebhookUseCase {
 	private final StripeRefundPort stripeRefundPort;
 	private final StripeProperties stripeProperties;
 	private final TransactionTemplate transactionTemplate;
+	private final PaymentEventOutboxRecorder paymentEventOutboxRecorder;
 
 	public HandleStripeWebhookService(
 			StripeWebhookVerificationPort verificationPort,
@@ -71,7 +72,8 @@ public class HandleStripeWebhookService implements HandleStripeWebhookUseCase {
 			StripeCheckoutPort stripeCheckoutPort,
 			StripeRefundPort stripeRefundPort,
 			StripeProperties stripeProperties,
-			TransactionTemplate transactionTemplate) {
+			TransactionTemplate transactionTemplate,
+			PaymentEventOutboxRecorder paymentEventOutboxRecorder) {
 		this.verificationPort = verificationPort;
 		this.webhookRepositoryPort = webhookRepositoryPort;
 		this.paymentRepositoryPort = paymentRepositoryPort;
@@ -80,6 +82,7 @@ public class HandleStripeWebhookService implements HandleStripeWebhookUseCase {
 		this.stripeRefundPort = stripeRefundPort;
 		this.stripeProperties = stripeProperties;
 		this.transactionTemplate = transactionTemplate;
+		this.paymentEventOutboxRecorder = paymentEventOutboxRecorder;
 	}
 
 	@Override
@@ -247,6 +250,7 @@ public class HandleStripeWebhookService implements HandleStripeWebhookUseCase {
 						.orElse(null);
 				if (change != null) {
 					paymentRepositoryPort.update(current, change);
+					paymentEventOutboxRecorder.recordPaymentSucceeded(current);
 				}
 
 				webhookRepositoryPort.markProcessed(event.eventId(), current.getPaymentUuid(), now);
@@ -739,6 +743,7 @@ public class HandleStripeWebhookService implements HandleStripeWebhookUseCase {
 							.orElse(null);
 					if (change != null) {
 						paymentRepositoryPort.update(payment, change);
+						paymentEventOutboxRecorder.recordPaymentRefunded(payment, refund);
 					}
 				}
 

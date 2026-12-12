@@ -85,6 +85,9 @@ class HandleStripeWebhookServiceTest {
 	@Mock
 	private TransactionTemplate transactionTemplate;
 
+	@Mock
+	private PaymentEventOutboxRecorder paymentEventOutboxRecorder;
+
 	private HandleStripeWebhookService service;
 
 	@BeforeEach
@@ -99,7 +102,8 @@ class HandleStripeWebhookServiceTest {
 				stripeCheckoutPort,
 				stripeRefundPort,
 				properties,
-				transactionTemplate);
+				transactionTemplate,
+				paymentEventOutboxRecorder);
 		org.mockito.Mockito.lenient()
 				.doAnswer(invocation -> {
 					Consumer<TransactionStatus> callback = invocation.getArgument(0);
@@ -134,6 +138,7 @@ class HandleStripeWebhookServiceTest {
 		assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
 		assertThat(paymentCaptor.getValue().getProviderIntentId()).isEqualTo(INTENT_ID);
 		assertThat(paymentCaptor.getValue().getProviderChargeId()).isEqualTo(CHARGE_ID);
+		verify(paymentEventOutboxRecorder).recordPaymentSucceeded(paymentCaptor.getValue());
 		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
 	}
 
@@ -504,6 +509,7 @@ class HandleStripeWebhookServiceTest {
 
 		verify(paymentRefundRepositoryPort).update(any(PaymentRefund.class), eq(RefundStatus.PROCESSING));
 		verify(paymentRepositoryPort).update(any(Payment.class), any());
+		verify(paymentEventOutboxRecorder).recordPaymentRefunded(any(Payment.class), any(PaymentRefund.class));
 		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
 	}
 
@@ -526,6 +532,7 @@ class HandleStripeWebhookServiceTest {
 
 		verify(paymentRefundRepositoryPort, never()).update(any(), any());
 		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(paymentEventOutboxRecorder, never()).recordPaymentRefunded(any(), any());
 		verify(webhookRepositoryPort).markProcessed(eq(EVENT_ID), eq(PAYMENT), any());
 	}
 

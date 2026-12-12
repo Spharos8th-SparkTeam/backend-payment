@@ -25,6 +25,17 @@ spring:
       enabled: false
       import-check:
         enabled: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        "[enable.idempotence]": true
+        "[max.block.ms]": 3000
+        "[request.timeout.ms]": 10000
+        "[delivery.timeout.ms]": 20000
 
 eureka:
   client:
@@ -36,3 +47,11 @@ stripe:
   success-url: http://localhost:3000/payments/success
   cancel-url: http://localhost:3000/payments/cancel
   environment: test
+
+payment:
+  events:
+    topic: payment.events
+    lease-seconds: 45
+    ack-timeout-seconds: 22
+    outbox:
+      scheduler-enabled: false

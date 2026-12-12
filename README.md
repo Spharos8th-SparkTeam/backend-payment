@@ -2,7 +2,7 @@
 
 ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
-현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불·환불 상세 조회까지 구현된 상태다. 구매 서비스 거래 상태·환불 가능 여부 검증 및 환불 결과 연동, Outbox는 후속이다. 해당 연동이 완료되기 전까지 운영 배포 및 실제 사용자 대상 환불 기능 제공은 보류한다.
+현재는 도메인·영속성·결제 상세 조회·Checkout Sessions 결제 요청·Stripe 웹훅 승인/만료·승인 전 결제 취소·전액 환불·환불 상세 조회·결제 이벤트 Transactional Outbox까지 구현된 상태다. 구매 서비스 거래 상태·환불 가능 여부 검증 및 구매 Consumer 연동은 후속이다. 해당 연동이 완료되기 전까지 운영 배포 및 실제 사용자 대상 환불 기능 제공은 보류한다.
 
 ## 주요 기능
 
@@ -18,6 +18,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - 결제 환불 상세 조회 API (`GET /api/v1/payments/{paymentUuid}/refund`)
 - Stripe 웹훅 API (`POST /api/v1/payments/webhooks/stripe`, Gateway 사용자 인증 예외 경로)
 - 구매 서비스 거래 조회 (OpenFeign)
+- 결제 성공·환불 완료 이벤트 발행 (Transactional Outbox, Kafka `payment.events`)
 - 도메인 예외 → HTTP 응답 매핑
 - SpringDoc OpenAPI (JWT Bearer)
 - Actuator / Prometheus 메트릭 노출 준비
@@ -29,6 +30,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 - Spring Cloud 2025.1.5
 - Gradle 9.9.2
 - MySQL
+- Apache Kafka Producer
 - SpringDoc OpenAPI 3.0.3
 
 ## MSA 역할
@@ -48,7 +50,7 @@ backend-payment/
 │   └── payment-server-bootstrap.sql        # DB·계정 부트스트랩(선택)
 ├── src/main/java/com/spark/backend_payment/
 │   ├── BackendPaymentApplication.java
-│   ├── adaptor/                     # in(web auth/controller/response), out(mysql)
+│   ├── adaptor/                     # in(web, scheduler), out(mysql, kafka, pg, feign)
 │   ├── application/                 # port.in · port.out · service
 │   ├── common/                      # error, response
 │   ├── config/OpenApiConfig.java
@@ -79,9 +81,14 @@ backend-payment/
 | `STRIPE_CHECKOUT_SUCCESS_URL` | Checkout 성공 리다이렉트 (예: `http://localhost:3000/payments/success`) |
 | `STRIPE_CHECKOUT_CANCEL_URL` | Checkout 취소 리다이렉트 (예: `http://localhost:3000/payments/cancel`) |
 | `PAYMENT_TEST_DB_URL` | 영속성 테스트용 JDBC URL. 미설정 시 `jdbc:mysql://localhost:3306/payment_test?...` |
+| `KAFKA_BOOTSTRAP_SERVERS` | Kafka Broker 주소. Local은 `.env`에 확인된 주소를 넣는다. 없으면 기동에 실패한다 |
 
 `GATEWAY_INTERNAL_TOKEN_SECRET`이 없거나 Base64가 아니거나 32바이트 미만이면 애플리케이션이 기동되지 않는다.
-`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_ENVIRONMENT`, Checkout URL이 없으면 기동에 실패한다.
+`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_ENVIRONMENT`, Checkout URL, `KAFKA_BOOTSTRAP_SERVERS`가 없으면 기동에 실패한다.
+
+Prod 배포는 GitHub Secret `PROD_KAFKA_BOOTSTRAP_SERVERS`를 컨테이너의 `KAFKA_BOOTSTRAP_SERVERS`로 전달한다. Dev Kafka 주소와 Secret은 아직 준비되지 않았으므로, Dev 설정이 끝나기 전에는 이 버전을 Dev에 배포하지 않는다.
+
+결제 이벤트 명세, Outbox 재시도, 장애 대응, 운영 재처리: `docs/payment-events.md`
 
 Checkout Sessions: `docs/stripe-checkout-sessions.md`  
 Webhook: `docs/stripe-webhook.md`
@@ -141,7 +148,9 @@ FLUSH PRIVILEGES;
 
 ### 2. 신규 DB — 전체 스키마
 
-테이블이 없는 신규 DB에는 `payment-current.sql`만 적용한다. 이 파일에 Checkout Session 관련 정의가 이미 포함되어 있다.
+테이블이 없는 신규 DB에는 `payment-current.sql`만 적용한다. 이 파일에 Checkout Session 관련 정의와 `outbox_event`, `processed_event` 정의가 이미 포함되어 있다.
+
+이미 결제 테이블이 있는 DB에는 전체 스크립트를 다시 실행하지 않는다. `outbox_event`와 `processed_event`가 없으면 `docs/payment-events.md`의 CREATE TABLE을 해당 DB에 적용한다. `payment_test`의 기존 `outbox_event` 정렬 방법도 같은 문서에 있다.
 
 ```bash
 # backend-payment 모듈 루트에서 실행
@@ -377,6 +386,25 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 ./gradlew test --tests com.spark.backend_payment.application.service.GetPaymentDetailServiceTest
 ./gradlew test --tests com.spark.backend_payment.application.service.RefundPaymentServiceTest
 ./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
+```
+
+## 결제 이벤트 Outbox 테스트
+
+기본 `test`는 Kafka 통합 테스트를 제외한다. DB 테스트 전에 `payment_test`의 `outbox_event` 구조를 `docs/payment-events.md`에 맞춘다. 테스트 프로필에서는 Scheduler가 자동 실행되지 않는다.
+
+```bash
+./gradlew test --tests com.spark.backend_payment.application.service.PaymentEventOutboxRecorderTest
+./gradlew test --tests com.spark.backend_payment.application.service.PublishOutboxEventsServiceTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.kafka.KafkaPaymentEventPublisherTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.OutboxEventPersistenceAdapterTest
+./gradlew test --tests com.spark.backend_payment.adaptor.out.mysql.PaymentOutboxAtomicityTest
+./gradlew test --tests com.spark.backend_payment.architecture.HexagonalArchitectureTest
+```
+
+실제 Broker가 준비된 뒤 Kafka 통합 테스트를 실행한다. `KAFKA_BOOTSTRAP_SERVERS`는 테스트 환경의 Broker 주소를 가리켜야 한다.
+
+```bash
+./gradlew kafkaIntegrationTest
 ```
 
 ## 검증

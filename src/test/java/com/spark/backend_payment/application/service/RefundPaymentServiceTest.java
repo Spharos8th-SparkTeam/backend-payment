@@ -79,6 +79,9 @@ class RefundPaymentServiceTest {
 	@Mock
 	private TransactionTemplate transactionTemplate;
 
+	@Mock
+	private PaymentEventOutboxRecorder paymentEventOutboxRecorder;
+
 	private RefundPaymentService service;
 
 	@BeforeEach
@@ -90,6 +93,7 @@ class RefundPaymentServiceTest {
 				stripeRefundPort,
 				stripeProperties,
 				transactionTemplate,
+				paymentEventOutboxRecorder,
 				clock);
 		org.mockito.Mockito.lenient()
 				.doAnswer(invocation -> {
@@ -139,6 +143,7 @@ class RefundPaymentServiceTest {
 				.isEqualTo(StripeRefundIdempotencyKeys.forRefund(commandCaptor.getValue().refundUuid()))
 				.isNotEqualTo(IDEMPOTENCY_KEY);
 		verify(paymentRepositoryPort).update(any(Payment.class), any());
+		verify(paymentEventOutboxRecorder).recordPaymentRefunded(any(Payment.class), any());
 	}
 
 	@Test

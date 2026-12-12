@@ -128,9 +128,34 @@ class HexagonalArchitectureTest {
                         .resideInAnyPackage(
                                         "..adaptor.out.pg..",
                                         "..adaptor.out.feign..",
+                                        "..adaptor.out.kafka..",
                                         "org.springframework.cloud.openfeign..",
                                         "feign..",
                                         "com.stripe..");
+
+                rule.check(classes);
+        }
+
+        @Test
+        void applicationShouldNotDependOnKafka() {
+                ArchRule rule = noClasses()
+                        .that()
+                        .resideInAPackage("..application..")
+                        .should()
+                        .dependOnClassesThat()
+                        .resideInAnyPackage("org.springframework.kafka..", "org.apache.kafka..");
+
+                rule.check(classes);
+        }
+
+        @Test
+        void domainShouldNotDependOnKafka() {
+                ArchRule rule = noClasses()
+                        .that()
+                        .resideInAPackage("..domain..")
+                        .should()
+                        .dependOnClassesThat()
+                        .resideInAnyPackage("org.springframework.kafka..", "org.apache.kafka..");
 
                 rule.check(classes);
         }
