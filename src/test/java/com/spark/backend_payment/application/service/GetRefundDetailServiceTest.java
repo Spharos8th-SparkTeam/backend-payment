@@ -252,8 +252,8 @@ class GetRefundDetailServiceTest {
 	}
 
 	@Test
-	@DisplayName("결제 생성 시각이 오래되어도 환불 상세는 조회된다")
-	void doesNotApplyFiveYearRetentionLimit() {
+	@DisplayName("환불 상세 조회는 결제 보존 기간 검증용 조회를 사용하지 않는다")
+	void doesNotLoadPaymentForRetentionCheck() {
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
 				.thenReturn(Optional.of(restoredPayment(PaymentStatus.REFUNDED)));
 		when(paymentRefundRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
