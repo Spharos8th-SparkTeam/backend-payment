@@ -1,5 +1,6 @@
 package com.spark.backend_payment.application.service;
 
+import com.spark.backend_payment.application.StripeRefundIdempotencyKeys;
 import com.spark.backend_payment.application.port.in.RefundPaymentResult;
 import com.spark.backend_payment.application.port.in.RefundPaymentUseCase;
 import com.spark.backend_payment.application.port.out.PaymentRefundRepositoryPort;
@@ -47,7 +48,8 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 
 	/**
 	 * Stripe API v1 멱등 키는 최소 약 24시간 보존된다. READY 환불 재생성은 이 시간 안에만
-	 * 시도한다. 경과 후에는 키 만료로 새 Refund가 생길 수 있어 무조건 재요청하지 않는다.
+	 * 동일 Stripe 멱등 키({@code refund:{refundUuid}})로 시도한다. 경과 후에는 키 만료로 새
+	 * Refund가 생길 수 있어 무조건 재요청하지 않는다.
 	 */
 	static final Duration STRIPE_IDEMPOTENCY_RETENTION = Duration.ofHours(24);
 
@@ -245,12 +247,13 @@ public class RefundPaymentService implements RefundPaymentUseCase {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
 
+		// 사용자 Idempotency-Key는 DB 멱등성만 담당. Stripe에는 refundUuid 기반 키를 쓴다.
 		return stripeRefundPort.createRefund(
 				new CreateRefundCommand(
 						paymentIntentId,
 						chargeId,
 						payment.getAmount(),
-						refund.getIdempotencyKey(),
+						StripeRefundIdempotencyKeys.forRefund(refund.getRefundUuid()),
 						payment.getPaymentUuid(),
 						refund.getRefundUuid(),
 						stripeProperties.getEnvironment()));

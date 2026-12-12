@@ -7,6 +7,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.spark.backend_payment.application.StripeRefundIdempotencyKeys;
 import com.spark.backend_payment.application.port.in.RefundPaymentResult;
 import com.spark.backend_payment.application.port.out.PaymentRefundRepositoryPort;
 import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
@@ -134,8 +135,42 @@ class RefundPaymentServiceTest {
 				ArgumentCaptor.forClass(CreateRefundCommand.class);
 		verify(stripeRefundPort).createRefund(commandCaptor.capture());
 		assertThat(commandCaptor.getValue().paymentIntentId()).isEqualTo(INTENT_ID);
-		assertThat(commandCaptor.getValue().stripeIdempotencyKey()).isEqualTo(IDEMPOTENCY_KEY);
+		assertThat(commandCaptor.getValue().stripeIdempotencyKey())
+				.isEqualTo(StripeRefundIdempotencyKeys.forRefund(commandCaptor.getValue().refundUuid()))
+				.isNotEqualTo(IDEMPOTENCY_KEY);
 		verify(paymentRepositoryPort).update(any(Payment.class), any());
+	}
+
+	@Test
+	@DisplayName("READY 환불 재시도는 동일 refundUuid 기반 Stripe 멱등 키를 재사용한다")
+	void retriesReadyRefundWithSameStripeIdempotencyKey() {
+		Payment payment = succeededPayment();
+		PaymentRefund ready = readyRefund(REFUND_UUID);
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(
+						Optional.of(payment),
+						Optional.of(payment),
+						Optional.of(refundedPayment(payment)));
+		when(paymentRefundRepositoryPort.findByIdempotencyKey(IDEMPOTENCY_KEY))
+				.thenReturn(Optional.of(ready));
+		when(stripeRefundPort.createRefund(any())).thenReturn(succeededStripeResult());
+		when(paymentRefundRepositoryPort.findByRefundUuidForUpdate(REFUND_UUID))
+				.thenReturn(Optional.of(readyRefund(REFUND_UUID)));
+		when(paymentRefundRepositoryPort.findByRefundUuid(REFUND_UUID))
+				.thenReturn(Optional.of(succeededRefund(REFUND_UUID)));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(PAYMENT_UUID))
+				.thenAnswer(invocation -> Optional.of(copySucceeded(payment)));
+
+		RefundPaymentResult result =
+				service.refundPayment(PAYMENT_UUID, BUYER, REASON, IDEMPOTENCY_KEY);
+
+		assertThat(result.refundStatus()).isEqualTo("SUCCEEDED");
+		ArgumentCaptor<CreateRefundCommand> commandCaptor =
+				ArgumentCaptor.forClass(CreateRefundCommand.class);
+		verify(stripeRefundPort).createRefund(commandCaptor.capture());
+		assertThat(commandCaptor.getValue().stripeIdempotencyKey())
+				.isEqualTo(StripeRefundIdempotencyKeys.forRefund(REFUND_UUID));
+		assertThat(commandCaptor.getValue().stripeIdempotencyKey()).isNotEqualTo(IDEMPOTENCY_KEY);
 	}
 
 	@Test

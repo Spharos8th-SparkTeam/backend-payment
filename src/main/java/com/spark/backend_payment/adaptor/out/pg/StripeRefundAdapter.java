@@ -64,6 +64,7 @@ public class StripeRefundAdapter implements StripeRefundPort {
 			return toResult(refund);
 		} catch (ApiConnectionException | RateLimitException exception) {
 			log.warn("Stripe Refund 생성 연결/한도 실패. type={}", exception.getClass().getSimpleName());
+			// 응답 유실·한도 — Refund 생성 여부 불확실. READY/활성 슬롯을 유지한다.
 			throw new BusinessException(ErrorCode.BAD_GATEWAY);
 		} catch (AuthenticationException exception) {
 			log.error(
@@ -71,6 +72,7 @@ public class StripeRefundAdapter implements StripeRefundPort {
 					exception.getClass().getSimpleName(),
 					exception.getStatusCode(),
 					exception.getCode());
+			// 인증 오류만으로 미생성 확정이 아니며 FAILED로 확정하지 않는다.
 			throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
 		} catch (StripeException exception) {
 			if (exception instanceof PermissionException) {
@@ -95,7 +97,8 @@ public class StripeRefundAdapter implements StripeRefundPort {
 					exception.getClass().getSimpleName(),
 					statusCode,
 					exception.getCode());
-			// 이미 전액 환불된 Charge 등 — 호출측에서 결제/환불 상태를 재조회한다.
+			// 4xx/invalid_request 만으로 미생성·FAILED를 단정하지 않는다.
+			// charge_already_refunded·멱등 충돌 등은 기존 환불 실행 가능성이 있어 READY를 유지한다.
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}
 	}
