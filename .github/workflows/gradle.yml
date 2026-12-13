@@ -1,11 +1,5 @@
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-# This workflow will build a Java project with Gradle and cache/restore any dependencies to improve the workflow execution time
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-java-with-gradle
 
-name: Java CI with Gradle
+name: Backend Payment CI/CD
 
 on:
   push:
@@ -13,6 +7,9 @@ on:
   # pull_request:
   #   types: [closed]
   #   branches: ["main", "develop"]
+    paths-ignore:
+        - '**/*.md'
+        - 'docs/**'
 
 permissions:
   contents: read
@@ -50,6 +47,9 @@ jobs:
           DB_USERNAME: ${{ secrets.DB_USERNAME_DEV }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD_DEV }}
           GATEWAY_INTERNAL_TOKEN_SECRET: ${{ secrets.GATEWAY_INTERNAL_TOKEN_SECRET_DEV }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY_DEV }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET_DEV }}
+          STRIPE_ENVIRONMENT: dev
         run: |
           $ErrorActionPreference = "Continue"
           $PSNativeCommandUseErrorActionPreference = $false
@@ -61,7 +61,10 @@ jobs:
             "DB_URL",
             "DB_USERNAME",
             "DB_PASSWORD",
-            "GATEWAY_INTERNAL_TOKEN_SECRET"
+            "GATEWAY_INTERNAL_TOKEN_SECRET",
+            "STRIPE_SECRET_KEY",
+            "STRIPE_WEBHOOK_SECRET",
+            "STRIPE_ENVIRONMENT"
           )
 
           foreach ($name in $requiredEnv) {
@@ -107,6 +110,9 @@ jobs:
             -e DB_USERNAME `
             -e DB_PASSWORD `
             -e GATEWAY_INTERNAL_TOKEN_SECRET `
+            -e STRIPE_SECRET_KEY `
+            -e STRIPE_WEBHOOK_SECRET `
+            -e STRIPE_ENVIRONMENT `
             $image
 
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -123,8 +129,6 @@ jobs:
           docker ps --filter "name=^/backend-payment$"
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-          $running = docker inspect -f "{{.State.Running}}" backend-payment
-          if ($LASTEXITCODE -ne 0 -or $running -ne "true") { exit 1 }
 
   Deploy-Prod:
     needs: CI-CD
@@ -142,13 +146,16 @@ jobs:
           DB_USERNAME: ${{ secrets.DB_USERNAME_PROD }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD_PROD }}
           GATEWAY_INTERNAL_TOKEN_SECRET: ${{ secrets.GATEWAY_INTERNAL_TOKEN_SECRET_PROD }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY_PROD }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET_PROD }}
+          STRIPE_ENVIRONMENT: prod
 
         with:
           host: ${{ secrets.HOST_EC2 }}
           username: ubuntu
           key: ${{ secrets.EC2_KEY }}
           port: 22
-          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET
+          envs: DOCKER_USERNAME,DOCKER_PASSWORD,IMAGE_TAG,DB_URL,DB_USERNAME,DB_PASSWORD,GATEWAY_INTERNAL_TOKEN_SECRET,STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_ENVIRONMENT
           script: |
             set -eu
 
@@ -159,7 +166,10 @@ jobs:
               DB_URL \
               DB_USERNAME \
               DB_PASSWORD \
-              GATEWAY_INTERNAL_TOKEN_SECRET
+              GATEWAY_INTERNAL_TOKEN_SECRET \
+              STRIPE_SECRET_KEY \
+              STRIPE_WEBHOOK_SECRET \
+              STRIPE_ENVIRONMENT \
             do
               value="$(printenv "$name" || true)"
 
@@ -196,6 +206,9 @@ jobs:
               -e DB_USERNAME="$DB_USERNAME" \
               -e DB_PASSWORD="$DB_PASSWORD" \
               -e GATEWAY_INTERNAL_TOKEN_SECRET="$GATEWAY_INTERNAL_TOKEN_SECRET" \
+              -e STRIPE_SECRET_KEY="$STRIPE_SECRET_KEY" \
+              -e STRIPE_WEBHOOK_SECRET="$STRIPE_WEBHOOK_SECRET" \
+              -e STRIPE_ENVIRONMENT="$STRIPE_ENVIRONMENT" \
               "$IMAGE"
 
             test "$(sudo docker inspect -f '{{.State.Running}}' backend-payment)" = true

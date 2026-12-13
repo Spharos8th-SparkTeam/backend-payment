@@ -21,6 +21,7 @@ class PaymentRefundRestoreTest {
 				RefundStatus.FAILED,
 				null,
 				"PG 거절",
+				null,
 				null);
 
 		assertThat(refund.getStatus()).isEqualTo(RefundStatus.FAILED);

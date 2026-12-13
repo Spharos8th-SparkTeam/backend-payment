@@ -30,7 +30,8 @@ class PaymentRefundEntityMapperTest {
 				RefundStatus.SUCCEEDED,
 				"re_1",
 				null,
-				completedAt);
+				completedAt,
+				Instant.parse("2026-01-01T00:00:00Z"));
 
 		PaymentRefundEntity entity = mapper.toEntity(refund);
 		PaymentRefund restored = mapper.toDomain(entity);
@@ -54,6 +55,7 @@ class PaymentRefundEntityMapperTest {
 				RefundStatus.READY,
 				null,
 				null,
+				null,
 				null);
 		PaymentRefundEntity entity = mapper.toEntity(ready);
 
@@ -67,7 +69,8 @@ class PaymentRefundEntityMapperTest {
 				RefundStatus.SUCCEEDED,
 				"re_1",
 				null,
-				completedAt);
+				completedAt,
+				null);
 		mapper.updateRefundResult(entity, succeeded);
 
 		assertThat(entity.getStatus()).isEqualTo(RefundStatus.SUCCEEDED);

@@ -48,6 +48,19 @@ public final class Money {
 				&& amount.compareTo(providerAmount) == 0;
 	}
 
+	// Stripe 등 PG 최소 단위(USD cent). 반올림하지 않고 정확히 변환 가능할 때만 반환한다.
+	public long toMinorUnits() {
+		if (currency != CurrencyCode.USD) {
+			throw new InvalidMoneyException("지원하지 않는 통화의 최소 단위 변환입니다.");
+		}
+		BigDecimal minor = amount.movePointRight(SCALE);
+		try {
+			return minor.longValueExact();
+		} catch (ArithmeticException exception) {
+			throw new InvalidMoneyException("금액은 소수점 이하 2자리까지만 허용합니다.");
+		}
+	}
+
 	public BigDecimal getAmount() {
 		return amount;
 	}

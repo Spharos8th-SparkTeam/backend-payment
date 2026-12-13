@@ -23,6 +23,7 @@ public class PaymentEntityMapper {
 				payment.getMethod(),
 				payment.getStatus(),
 				payment.getProvider(),
+				payment.getProviderSessionId(),
 				payment.getProviderIntentId(),
 				payment.getProviderChargeId(),
 				payment.getProductNameSnapshot(),
@@ -40,6 +41,7 @@ public class PaymentEntityMapper {
 	public void updatePaymentResult(PaymentEntity entity, Payment payment) {
 		entity.updatePaymentResult(
 				payment.getStatus(),
+				payment.getProviderSessionId(),
 				payment.getProviderIntentId(),
 				payment.getProviderChargeId(),
 				payment.getApprovedAt(),
@@ -64,6 +66,7 @@ public class PaymentEntityMapper {
 				entity.getTermsAgreedAt(),
 				entity.getIdempotencyKey(),
 				entity.getStatus(),
+				entity.getProviderSessionId(),
 				entity.getProviderIntentId(),
 				entity.getProviderChargeId(),
 				entity.getApprovedAt(),

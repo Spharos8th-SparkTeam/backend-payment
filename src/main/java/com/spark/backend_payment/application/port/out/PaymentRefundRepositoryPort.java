@@ -31,5 +31,7 @@ public interface PaymentRefundRepositoryPort {
 
 	Optional<PaymentRefund> findByIdempotencyKey(String idempotencyKey);
 
+	Optional<PaymentRefund> findByProviderRefundId(String providerRefundId);
+
 	List<PaymentRefund> findByPaymentUuid(UUID paymentUuid);
 }

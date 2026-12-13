@@ -35,6 +35,7 @@ public class Payment {
 	private final String idempotencyKey;
 
 	private PaymentStatus status;
+	private String providerSessionId;
 	private String providerIntentId;
 	private String providerChargeId;
 	private Instant approvedAt;
@@ -136,6 +137,7 @@ public class Payment {
 			Instant termsAgreedAt,
 			String idempotencyKey,
 			PaymentStatus status,
+			String providerSessionId,
 			String providerIntentId,
 			String providerChargeId,
 			Instant approvedAt,
@@ -156,6 +158,9 @@ public class Payment {
 		requireText(termsCode, MAX_TERMS_LENGTH, "약관 코드");
 		requireText(termsVersion, MAX_TERMS_LENGTH, "약관 버전");
 		requireText(idempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH, "멱등 키");
+		if (providerSessionId != null) {
+			requireText(providerSessionId, MAX_PROVIDER_ID_LENGTH, "PG 결제 세션 식별자");
+		}
 		if (providerIntentId != null) {
 			requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
 		}
@@ -184,6 +189,7 @@ public class Payment {
 						termsAgreedAt,
 						idempotencyKey);
 		payment.status = status;
+		payment.providerSessionId = providerSessionId;
 		payment.providerIntentId = providerIntentId;
 		payment.providerChargeId = providerChargeId;
 		payment.approvedAt = approvedAt;
@@ -194,6 +200,29 @@ public class Payment {
 		return payment;
 	}
 
+	// Checkout Session 연결. PaymentIntent ID 없이 READY → PROCESSING.
+	public Optional<PaymentStatusChange> attachCheckoutSession(
+			String providerSessionId, PaymentChangeSource source) {
+		requireText(providerSessionId, MAX_PROVIDER_ID_LENGTH, "PG 결제 세션 식별자");
+		requireNonNull(source, "변경 주체");
+
+		if (providerSessionId.equals(this.providerSessionId)) {
+			return Optional.empty();
+		}
+		if (this.providerSessionId != null) {
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 세션이 연결된 결제입니다.");
+		}
+		if (status != PaymentStatus.READY) {
+			throw new InvalidPaymentStateTransitionException(
+					"허용되지 않는 결제 상태 전이입니다. from=" + status + ", to=" + PaymentStatus.PROCESSING);
+		}
+
+		PaymentStatusChange statusChange = changeStatus(PaymentStatus.PROCESSING, source, null);
+		this.providerSessionId = providerSessionId;
+		return Optional.of(statusChange);
+	}
+
+	// PaymentIntent ID 연결. Checkout Session 경로와 역할을 분리한다.
 	public Optional<PaymentStatusChange> markProcessing(
 			String providerIntentId, PaymentChangeSource source) {
 		requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
@@ -210,6 +239,26 @@ public class Payment {
 		PaymentStatusChange statusChange = changeStatus(PaymentStatus.PROCESSING, source, null);
 		this.providerIntentId = providerIntentId;
 		return Optional.of(statusChange);
+	}
+
+	/**
+	 * Checkout Session으로 이미 PROCESSING인 결제에 PaymentIntent ID만 연결한다.
+	 * 상태 전이는 하지 않으며, 동일 ID 재연결은 무시하고 다른 ID 덮어쓰기는 거절한다.
+	 */
+	public void attachProviderIntentId(String providerIntentId) {
+		requireText(providerIntentId, MAX_PROVIDER_ID_LENGTH, "PG 결제 의도 식별자");
+
+		if (providerIntentId.equals(this.providerIntentId)) {
+			return;
+		}
+		if (this.providerIntentId != null) {
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 의도가 연결된 결제입니다.");
+		}
+		if (status != PaymentStatus.PROCESSING) {
+			throw new InvalidPaymentStateTransitionException(
+					"PaymentIntent는 PROCESSING 상태에서만 새로 연결할 수 있습니다. status=" + status);
+		}
+		this.providerIntentId = providerIntentId;
 	}
 
 	public Optional<PaymentStatusChange> succeed(
@@ -275,6 +324,35 @@ public class Payment {
 		return Optional.of(statusChange);
 	}
 
+	/**
+	 * Session 미연결 READY 복구 취소: Stripe Session ID를 기록한 뒤 READY → CANCELED 한다.
+	 * PROCESSING 이력을 남기지 않고, 만료 Webhook이 Session ID로 결제를 찾을 수 있게 한다.
+	 */
+	public Optional<PaymentStatusChange> cancelWithProviderSession(
+			String providerSessionId, String reason, PaymentChangeSource source, Instant now) {
+		requireText(providerSessionId, MAX_PROVIDER_ID_LENGTH, "PG 결제 세션 식별자");
+		requireText(reason, MAX_REASON_LENGTH, "취소 사유");
+		requireNonNull(source, "변경 주체");
+		requireNonNull(now, "처리 시각");
+
+		if (status == PaymentStatus.CANCELED) {
+			if (providerSessionId.equals(this.providerSessionId)) {
+				return Optional.empty();
+			}
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 세션으로 취소된 결제입니다.");
+		}
+		if (this.providerSessionId != null && !providerSessionId.equals(this.providerSessionId)) {
+			throw new InvalidPaymentStateTransitionException("이미 다른 PG 결제 세션이 연결된 결제입니다.");
+		}
+		if (status != PaymentStatus.READY && status != PaymentStatus.PROCESSING) {
+			throw new InvalidPaymentStateTransitionException(
+					"허용되지 않는 결제 상태 전이입니다. from=" + status + ", to=" + PaymentStatus.CANCELED);
+		}
+
+		this.providerSessionId = providerSessionId;
+		return cancel(reason, source, now);
+	}
+
 	// 전액 환불만 허용
 	public Optional<PaymentStatusChange> refund(
 			Money refundedAmount, String reason, PaymentChangeSource source) {
@@ -296,6 +374,28 @@ public class Payment {
 		return Optional.of(changeStatus(PaymentStatus.REFUNDED, source, reason));
 	}
 
+	/**
+	 * 전액 환불 성공 이후 Stripe가 환불 실패를 확정했을 때 Payment를 SUCCEEDED로 복구한다.
+	 * 일반 상태 전이와 구분하며, 승인 시각·Intent/Charge 식별자는 유지한다.
+	 */
+	public Optional<PaymentStatusChange> restoreSucceededAfterRefundFailure(
+			String reason, PaymentChangeSource source) {
+		requireText(reason, MAX_REASON_LENGTH, "복구 사유");
+		requireNonNull(source, "변경 주체");
+
+		if (status == PaymentStatus.SUCCEEDED) {
+			return Optional.empty();
+		}
+		if (status != PaymentStatus.REFUNDED) {
+			throw new InvalidPaymentStateTransitionException(
+					"환불 실패 복구는 REFUNDED에서만 허용됩니다. status=" + status);
+		}
+
+		PaymentStatus previous = status;
+		status = PaymentStatus.SUCCEEDED;
+		return Optional.of(new PaymentStatusChange(previous, PaymentStatus.SUCCEEDED, source, reason));
+	}
+
 	// 결제 존재 여부가 드러나지 않도록 메시지에 결제 정보를 담지 않음
 	public void verifyBuyer(UUID authenticatedBuyerUuid) {
 		if (authenticatedBuyerUuid == null || !buyerUuid.equals(authenticatedBuyerUuid)) {
@@ -303,18 +403,34 @@ public class Payment {
 		}
 	}
 
-	// 같은 멱등 키로 들어온 요청이 기존 결제와 같은 내용인지 확인
+	// 같은 멱등 키로 들어온 요청이 기존 결제와 같은 내용인지 확인 (금액은 Body에 없어 스냅샷 기준으로 유지)
 	public void assertSameRequest(
-			UUID requestedTradeUuid, UUID requestedBuyerUuid, Money requestedAmount) {
+			UUID requestedTradeUuid,
+			UUID requestedBuyerUuid,
+			PaymentMethod requestedMethod,
+			String requestedTermsCode,
+			String requestedTermsVersion) {
 		if (!tradeUuid.equals(requestedTradeUuid)
 				|| !buyerUuid.equals(requestedBuyerUuid)
-				|| !amount.equals(requestedAmount)) {
+				|| method != requestedMethod
+				|| !termsCode.equals(requestedTermsCode)
+				|| !termsVersion.equals(requestedTermsVersion)) {
 			throw new IdempotencyKeyConflictException("동일한 멱등 키에 다른 요청 내용이 전달되었습니다.");
 		}
 	}
 
 	public boolean blocksNewAttempt() {
 		return status.blocksNewAttempt();
+	}
+
+	/**
+	 * Checkout Session을 새로 만들 수 있는 상태인지.
+	 * READY 이고 Session/Intent 식별자가 모두 없을 때만 true.
+	 */
+	public boolean canCreateCheckoutSession() {
+		return status == PaymentStatus.READY
+				&& providerSessionId == null
+				&& providerIntentId == null;
 	}
 
 	private void assertProviderAmountMatches(BigDecimal providerAmount, String providerCurrencyCode) {
@@ -404,6 +520,10 @@ public class Payment {
 
 	public PaymentStatus getStatus() {
 		return status;
+	}
+
+	public String getProviderSessionId() {
+		return providerSessionId;
 	}
 
 	public String getProviderIntentId() {

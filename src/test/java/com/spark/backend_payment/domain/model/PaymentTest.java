@@ -169,6 +169,117 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("Checkout Session 연결 시 READY에서 PROCESSING으로 전이하고 Intent ID는 null이다")
+	void attachesCheckoutSessionFromReady() {
+		Payment payment = newPayment();
+
+		Optional<PaymentStatusChange> change =
+				payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(payment.getProviderSessionId()).isEqualTo("cs_test_1");
+		assertThat(payment.getProviderIntentId()).isNull();
+		assertThat(change)
+				.contains(
+						new PaymentStatusChange(
+								PaymentStatus.READY,
+								PaymentStatus.PROCESSING,
+								PaymentChangeSource.SYSTEM,
+								null));
+	}
+
+	@Test
+	@DisplayName("같은 Checkout Session 재전달은 이력 없이 무시한다")
+	void ignoresDuplicateAttachCheckoutSession() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		Optional<PaymentStatusChange> change =
+				payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getProviderSessionId()).isEqualTo("cs_test_1");
+	}
+
+	@Test
+	@DisplayName("PROCESSING 결제에 PaymentIntent ID를 상태 전이 없이 연결한다")
+	void attachesProviderIntentIdWhileProcessing() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+
+		payment.attachProviderIntentId(INTENT_ID);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(payment.getProviderIntentId()).isEqualTo(INTENT_ID);
+	}
+
+	@Test
+	@DisplayName("같은 PaymentIntent ID 재연결은 무시한다")
+	void ignoresDuplicateAttachProviderIntentId() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+		payment.attachProviderIntentId(INTENT_ID);
+
+		payment.attachProviderIntentId(INTENT_ID);
+
+		assertThat(payment.getProviderIntentId()).isEqualTo(INTENT_ID);
+	}
+
+	@Test
+	@DisplayName("이미 연결된 PaymentIntent ID를 다른 값으로 덮어쓰지 않는다")
+	void rejectsDifferentAttachProviderIntentId() {
+		Payment payment = newPayment();
+		payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+		payment.attachProviderIntentId(INTENT_ID);
+
+		assertThatThrownBy(() -> payment.attachProviderIntentId("pi_other"))
+				.isInstanceOf(InvalidPaymentStateTransitionException.class);
+	}
+
+	@Test
+	@DisplayName("READY 상태에서는 PaymentIntent ID를 새로 연결할 수 없다")
+	void rejectsAttachProviderIntentIdFromReady() {
+		Payment payment = newPayment();
+
+		assertThatThrownBy(() -> payment.attachProviderIntentId(INTENT_ID))
+				.isInstanceOf(InvalidPaymentStateTransitionException.class);
+	}
+
+	@Test
+	@DisplayName("READY이고 Session/Intent가 없을 때만 Checkout Session 생성이 가능하다")
+	void canCreateCheckoutSessionOnlyWhenReadyWithoutIds() {
+		Payment ready = newPayment();
+		assertThat(ready.canCreateCheckoutSession()).isTrue();
+
+		ready.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+		assertThat(ready.canCreateCheckoutSession()).isFalse();
+
+		Payment intentOnly = Payment.restore(
+				PAYMENT_UUID,
+				TRADE_UUID,
+				BUYER_UUID,
+				PRODUCT_UUID,
+				AMOUNT,
+				PaymentMethod.CARD,
+				PaymentProvider.STRIPE,
+				"상품",
+				"PURCHASE_TERMS",
+				"v1",
+				Instant.parse("2026-01-01T00:00:00Z"),
+				"idem-1",
+				PaymentStatus.PROCESSING,
+				null,
+				INTENT_ID,
+				null,
+				null,
+				null,
+				null,
+				null,
+				null);
+		assertThat(intentOnly.canCreateCheckoutSession()).isFalse();
+	}
+
+	@Test
 	@DisplayName("같은 PG 결제 의도로 다시 PROCESSING 처리하면 이력 없이 무시한다")
 	void ignoresDuplicateMarkProcessing() {
 		Payment payment = paymentIn(PaymentStatus.PROCESSING);
@@ -494,6 +605,39 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("READY에서 Session ID를 기록하며 CANCELED로 전이한다")
+	void cancelsReadyWithProviderSession() {
+		Payment payment = paymentIn(PaymentStatus.READY);
+
+		Optional<PaymentStatusChange> change = payment.cancelWithProviderSession(
+				"cs_recovered_1", "사용자 취소", PaymentChangeSource.USER, NOW);
+
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CANCELED);
+		assertThat(payment.getProviderSessionId()).isEqualTo("cs_recovered_1");
+		assertThat(payment.getCanceledAt()).isEqualTo(NOW);
+		assertThat(change)
+				.contains(
+						new PaymentStatusChange(
+								PaymentStatus.READY,
+								PaymentStatus.CANCELED,
+								PaymentChangeSource.USER,
+								"사용자 취소"));
+	}
+
+	@Test
+	@DisplayName("동일 Session으로 이미 CANCELED면 cancelWithProviderSession은 이력을 남기지 않는다")
+	void ignoresDuplicateCancelWithSameProviderSession() {
+		Payment payment = paymentIn(PaymentStatus.READY);
+		payment.cancelWithProviderSession("cs_recovered_1", "사용자 취소", PaymentChangeSource.USER, NOW);
+
+		Optional<PaymentStatusChange> change = payment.cancelWithProviderSession(
+				"cs_recovered_1", "사용자 취소", PaymentChangeSource.USER, NOW.plusSeconds(60));
+
+		assertThat(change).isEmpty();
+		assertThat(payment.getCanceledAt()).isEqualTo(NOW);
+	}
+
+	@Test
 	@DisplayName("SUCCEEDED 결제는 취소할 수 없고 환불 절차를 거쳐야 한다")
 	void cannotCancelAfterSuccess() {
 		Payment payment = paymentIn(PaymentStatus.SUCCEEDED);
@@ -553,6 +697,25 @@ class PaymentTest {
 	}
 
 	@Test
+	@DisplayName("환불 사후 실패 복구는 REFUNDED를 SUCCEEDED로 되돌리고 승인 정보를 유지한다")
+	void restoresSucceededAfterRefundFailure() {
+		Payment payment = paymentIn(PaymentStatus.REFUNDED);
+		Instant approvedAt = payment.getApprovedAt();
+		String chargeId = payment.getProviderChargeId();
+
+		Optional<PaymentStatusChange> change = payment.restoreSucceededAfterRefundFailure(
+				"Stripe refund failed after success", PaymentChangeSource.WEBHOOK);
+
+		assertThat(change).isPresent();
+		assertThat(change.get().previousStatus()).isEqualTo(PaymentStatus.REFUNDED);
+		assertThat(change.get().currentStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(change.get().changeSource()).isEqualTo(PaymentChangeSource.WEBHOOK);
+		assertThat(payment.getStatus()).isEqualTo(PaymentStatus.SUCCEEDED);
+		assertThat(payment.getApprovedAt()).isEqualTo(approvedAt);
+		assertThat(payment.getProviderChargeId()).isEqualTo(chargeId);
+	}
+
+	@Test
 	@DisplayName("구매자 본인이면 통과하고 다른 사용자거나 null이면 접근을 거절한다")
 	void verifiesBuyer() {
 		Payment payment = newPayment();
@@ -570,13 +733,20 @@ class PaymentTest {
 	void assertsSameRequest() {
 		Payment payment = newPayment();
 
-		payment.assertSameRequest(TRADE_UUID, BUYER_UUID, AMOUNT);
+		payment.assertSameRequest(
+				TRADE_UUID, BUYER_UUID, PaymentMethod.CARD, "PURCHASE_TERMS", "v1");
 
-		assertThatThrownBy(() -> payment.assertSameRequest(UUID.randomUUID(), BUYER_UUID, AMOUNT))
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						UUID.randomUUID(), BUYER_UUID, PaymentMethod.CARD, "PURCHASE_TERMS", "v1"))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
-		assertThatThrownBy(() -> payment.assertSameRequest(TRADE_UUID, UUID.randomUUID(), AMOUNT))
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						TRADE_UUID, UUID.randomUUID(), PaymentMethod.CARD, "PURCHASE_TERMS", "v1"))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
-		assertThatThrownBy(() -> payment.assertSameRequest(TRADE_UUID, BUYER_UUID, usd("1.00")))
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						TRADE_UUID, BUYER_UUID, PaymentMethod.MOBILE, "PURCHASE_TERMS", "v1"))
+				.isInstanceOf(IdempotencyKeyConflictException.class);
+		assertThatThrownBy(() -> payment.assertSameRequest(
+						TRADE_UUID, BUYER_UUID, PaymentMethod.CARD, "OTHER", "v1"))
 				.isInstanceOf(IdempotencyKeyConflictException.class);
 	}
 

@@ -93,6 +93,14 @@ public class PaymentRefundPersistenceAdapter implements PaymentRefundRepositoryP
 
 	@Override
 	@Transactional(readOnly = true)
+	public Optional<PaymentRefund> findByProviderRefundId(String providerRefundId) {
+		return paymentRefundJpaRepository
+				.findByProviderRefundId(providerRefundId)
+				.map(paymentRefundEntityMapper::toDomain);
+	}
+
+	@Override
+	@Transactional(readOnly = true)
 	public List<PaymentRefund> findByPaymentUuid(UUID paymentUuid) {
 		return paymentRefundJpaRepository.findByPaymentUuid(paymentUuid.toString()).stream()
 				.map(paymentRefundEntityMapper::toDomain)

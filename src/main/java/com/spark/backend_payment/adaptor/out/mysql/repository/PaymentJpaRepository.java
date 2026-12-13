@@ -22,6 +22,13 @@ public interface PaymentJpaRepository extends JpaRepository<PaymentEntity, Long>
 
 	Optional<PaymentEntity> findByIdempotencyKey(String idempotencyKey);
 
+	Optional<PaymentEntity> findByProviderSessionId(String providerSessionId);
+
+	@Lock(LockModeType.PESSIMISTIC_WRITE)
+	@Query("select p from PaymentEntity p where p.providerSessionId = :providerSessionId")
+	Optional<PaymentEntity> findByProviderSessionIdForUpdate(
+			@Param("providerSessionId") String providerSessionId);
+
 	List<PaymentEntity> findByTradeUuid(String tradeUuid);
 
 	@Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -29,6 +36,7 @@ public interface PaymentJpaRepository extends JpaRepository<PaymentEntity, Long>
 			"""
 			update PaymentEntity p
 			set p.status = :status,
+				p.providerSessionId = :providerSessionId,
 				p.providerIntentId = :providerIntentId,
 				p.providerChargeId = :providerChargeId,
 				p.approvedAt = :approvedAt,
@@ -45,6 +53,7 @@ public interface PaymentJpaRepository extends JpaRepository<PaymentEntity, Long>
 			@Param("paymentUuid") String paymentUuid,
 			@Param("expectedStatus") PaymentStatus expectedStatus,
 			@Param("status") PaymentStatus status,
+			@Param("providerSessionId") String providerSessionId,
 			@Param("providerIntentId") String providerIntentId,
 			@Param("providerChargeId") String providerChargeId,
 			@Param("approvedAt") Instant approvedAt,

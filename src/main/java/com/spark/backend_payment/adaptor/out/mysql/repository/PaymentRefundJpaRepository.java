@@ -22,6 +22,8 @@ public interface PaymentRefundJpaRepository extends JpaRepository<PaymentRefundE
 
 	Optional<PaymentRefundEntity> findByIdempotencyKey(String idempotencyKey);
 
+	Optional<PaymentRefundEntity> findByProviderRefundId(String providerRefundId);
+
 	List<PaymentRefundEntity> findByPaymentUuid(String paymentUuid);
 
 	@Modifying(clearAutomatically = true, flushAutomatically = true)

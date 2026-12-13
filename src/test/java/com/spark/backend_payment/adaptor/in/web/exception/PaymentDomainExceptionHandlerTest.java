@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.error.ErrorResponseDTO;
+import com.spark.backend_payment.domain.exception.ActivePaymentExistsException;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
+import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.exception.InvalidMoneyException;
 import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
 import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
@@ -57,6 +59,24 @@ class PaymentDomainExceptionHandlerTest {
 				new ConcurrentPaymentUpdateException("concurrent update"));
 
 		assertErrorResponse(response, ErrorCode.INVALID_PAYMENT_STATE, 409);
+	}
+
+	@Test
+	@DisplayName("멱등 키 충돌은 IDEMPOTENCY_KEY_CONFLICT로 매핑한다")
+	void idempotencyKeyConflictMapsToDedicatedErrorCode() {
+		ResponseEntity<ErrorResponseDTO> response = handler.handleIdempotencyConflict(
+				new IdempotencyKeyConflictException("idempotency conflict"));
+
+		assertErrorResponse(response, ErrorCode.IDEMPOTENCY_KEY_CONFLICT, 409);
+	}
+
+	@Test
+	@DisplayName("활성 결제 중복은 ACTIVE_PAYMENT_EXISTS로 매핑한다")
+	void activePaymentExistsMapsToDedicatedErrorCode() {
+		ResponseEntity<ErrorResponseDTO> response = handler.handleActivePaymentExists(
+				new ActivePaymentExistsException("active payment exists"));
+
+		assertErrorResponse(response, ErrorCode.ACTIVE_PAYMENT_EXISTS, 409);
 	}
 
 	@Test

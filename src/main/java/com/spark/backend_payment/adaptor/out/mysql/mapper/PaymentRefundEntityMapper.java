@@ -42,6 +42,7 @@ public class PaymentRefundEntityMapper {
 				entity.getStatus(),
 				entity.getProviderRefundId(),
 				entity.getFailureReason(),
-				entity.getCompletedAt());
+				entity.getCompletedAt(),
+				entity.getCreatedAt());
 	}
 }

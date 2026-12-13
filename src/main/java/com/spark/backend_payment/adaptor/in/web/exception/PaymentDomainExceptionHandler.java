@@ -2,8 +2,10 @@ package com.spark.backend_payment.adaptor.in.web.exception;
 
 import com.spark.backend_payment.common.error.ErrorCode;
 import com.spark.backend_payment.common.error.ErrorResponseDTO;
+import com.spark.backend_payment.domain.exception.ActivePaymentExistsException;
 import com.spark.backend_payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.spark.backend_payment.domain.exception.ConcurrentRefundUpdateException;
+import com.spark.backend_payment.domain.exception.IdempotencyKeyConflictException;
 import com.spark.backend_payment.domain.exception.InvalidPaymentStateTransitionException;
 import com.spark.backend_payment.domain.exception.PaymentAccessDeniedException;
 import com.spark.backend_payment.domain.exception.PaymentAmountMismatchException;
@@ -37,6 +39,20 @@ public class PaymentDomainExceptionHandler {
 			InvalidPaymentStateTransitionException exception) {
 		log.warn("결제 상태 전이 거절");
 		return buildErrorResponse(ErrorCode.INVALID_PAYMENT_STATE);
+	}
+
+	@ExceptionHandler(IdempotencyKeyConflictException.class)
+	public ResponseEntity<ErrorResponseDTO> handleIdempotencyConflict(
+			IdempotencyKeyConflictException exception) {
+		log.warn("결제 멱등 키 충돌");
+		return buildErrorResponse(ErrorCode.IDEMPOTENCY_KEY_CONFLICT);
+	}
+
+	@ExceptionHandler(ActivePaymentExistsException.class)
+	public ResponseEntity<ErrorResponseDTO> handleActivePaymentExists(
+			ActivePaymentExistsException exception) {
+		log.warn("활성 결제 중복");
+		return buildErrorResponse(ErrorCode.ACTIVE_PAYMENT_EXISTS);
 	}
 
 	@ExceptionHandler({ConcurrentPaymentUpdateException.class, ConcurrentRefundUpdateException.class})
