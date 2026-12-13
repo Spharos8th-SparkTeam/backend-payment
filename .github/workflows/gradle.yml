@@ -169,7 +169,7 @@ jobs:
               GATEWAY_INTERNAL_TOKEN_SECRET \
               STRIPE_SECRET_KEY \
               STRIPE_WEBHOOK_SECRET \
-              STRIPE_ENVIRONMENT \
+              STRIPE_ENVIRONMENT
             do
               value="$(printenv "$name" || true)"
 
