@@ -320,43 +320,172 @@ ALTER TABLE outbox_event
 
 이미 있는 컬럼은 추가하지 않는다.
 
-3. 기존 행의 상태를 보정한다. `published_at`이 있으면 `PUBLISHED`, 없으면 `PENDING`으로 둔다. 발행 중이던 행은 이 기능 이전에 없으므로 claim 컬럼은 비운다.
+3. 기존 발행 완료 행만 상태를 맞춘다. `published_at`이 있으면 `PUBLISHED`로 두고, `event_id`, `aggregate_uuid`, `payload`, `published_at`은 바꾸지 않는다. 미발행 행은 이 단계에서 `PENDING`으로 바꾸지 않는다. 발행 중이던 행은 이 기능 이전에 없으므로 claim 컬럼은 비운다.
 
 ```sql
 UPDATE outbox_event
-SET status = CASE
-        WHEN published_at IS NOT NULL THEN 'PUBLISHED'
-        ELSE 'PENDING'
-    END,
+SET status = 'PUBLISHED',
     retry_count = COALESCE(retry_count, 0),
     next_retry_at = NULL,
     last_error = NULL,
     claimed_by = NULL,
     claim_token = NULL,
     claimed_until = NULL
-WHERE status IS NULL
-   OR retry_count IS NULL;
+WHERE published_at IS NOT NULL
+  AND (status IS NULL OR status <> 'PUBLISHED' OR retry_count IS NULL);
+
+UPDATE outbox_event
+SET retry_count = COALESCE(retry_count, 0),
+    next_retry_at = NULL,
+    last_error = NULL,
+    claimed_by = NULL,
+    claim_token = NULL,
+    claimed_until = NULL
+WHERE published_at IS NULL
+  AND retry_count IS NULL;
 ```
 
-4. `partition_key`는 payload의 `data.tradeUuid`로 채운다. 값이 없으면 이후 단계를 중단하고 행을 직접 확인한다.
+4. UUID와 이벤트 계약을 검증한다. `tradeUuid`, `paymentUuid`, `refundUuid`, `buyerUuid`, `productUuid`, payload `eventId`는 JSON 문자열이어야 하고, UUID 형식이어야 한다. JSON null, 문자열 `"null"`, 빈 문자열, UUID가 아닌 값은 제외한다. 잘못된 값을 임의의 UUID로 대체하지 않는다. `UUID()`나 새 식별자로 채우지 않는다.
+
+`PAYMENT_SUCCEEDED`는 `paymentUuid`, `tradeUuid`, `buyerUuid`, `productUuid`를 검증한다. `PAYMENT_REFUNDED`는 여기에 `refundUuid`를 더해 검증한다. 아래 조회가 한 건이라도 반환하면 해당 행을 보정하기 전에 `partition_key`, `dedupe_key`를 채우지 않고, 미발행 행을 발행 대상으로 바꾸지 않는다.
+
+```sql
+SELECT id, event_id, event_type, published_at, aggregate_type, aggregate_uuid
+FROM outbox_event
+WHERE event_id IS NULL
+   OR event_id NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.eventId')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventId')) = ''
+   OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventId'))) = 'null'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventId'))
+        NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventId')) <> event_id
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.tradeUuid')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid')) = ''
+   OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))) = 'null'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))
+        NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.paymentUuid')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid')) = ''
+   OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))) = 'null'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))
+        NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.buyerUuid')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.buyerUuid')) = ''
+   OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.buyerUuid'))) = 'null'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.buyerUuid'))
+        NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.productUuid')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.productUuid')) = ''
+   OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.productUuid'))) = 'null'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.productUuid'))
+        NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+   OR (
+        event_type = 'PAYMENT_REFUNDED'
+        AND (
+            JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundUuid')) <> 'STRING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid')) = ''
+            OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid'))) = 'null'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid'))
+                NOT REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+        )
+   );
+```
+
+JSON 경로가 없으면 `JSON_TYPE` 결과가 SQL NULL이므로, 아래 조회도 함께 실행해 누락 필드를 찾는다.
+
+```sql
+SELECT id, event_id, event_type, published_at
+FROM outbox_event
+WHERE JSON_EXTRACT(payload, '$.eventId') IS NULL
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.eventId')) = 'NULL'
+   OR JSON_EXTRACT(payload, '$.data.tradeUuid') IS NULL
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.tradeUuid')) = 'NULL'
+   OR JSON_EXTRACT(payload, '$.data.paymentUuid') IS NULL
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.paymentUuid')) = 'NULL'
+   OR JSON_EXTRACT(payload, '$.data.buyerUuid') IS NULL
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.buyerUuid')) = 'NULL'
+   OR JSON_EXTRACT(payload, '$.data.productUuid') IS NULL
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.productUuid')) = 'NULL'
+   OR (
+        event_type = 'PAYMENT_REFUNDED'
+        AND (
+            JSON_EXTRACT(payload, '$.data.refundUuid') IS NULL
+            OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundUuid')) = 'NULL'
+        )
+   );
+```
+
+5. 현재 이벤트 명세로 미발행 행과 발행 완료 행의 계약을 검증한다. `eventVersion`은 숫자 `1`, `eventType`은 DB `event_type`과 같은 문자열, payload `eventId`는 DB `event_id`와 같아야 한다. `PAYMENT_SUCCEEDED`와 `PAYMENT_REFUNDED`의 필수 필드와 데이터 타입을 확인한다.
+
+아래 조회가 반환한 미발행 행은 자동 발행하지 않는다. 운영자가 payload와 식별자를 확인한 뒤 원본 계약에 맞게 보정한다. 발행 완료 행이 조회되면 상태와 `event_id`는 유지하고, 제약조건 적용 전에 운영자가 확인한다.
+
+```sql
+SELECT id, event_id, event_type, published_at, aggregate_type, aggregate_uuid
+FROM outbox_event
+WHERE aggregate_type <> 'PAYMENT'
+   OR event_type NOT IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.eventType')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventType')) <> event_type
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.eventVersion')) NOT IN ('INTEGER', 'UNSIGNED INTEGER')
+   OR JSON_EXTRACT(payload, '$.eventVersion') <> 1
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.occurredAt')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.occurredAt'))
+        NOT REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$'
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data')) <> 'OBJECT'
+   OR aggregate_uuid <> JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.amount')) NOT IN ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')
+   OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.currencyCode')) <> 'STRING'
+   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.currencyCode')) = ''
+   OR (
+        event_type = 'PAYMENT_SUCCEEDED'
+        AND (
+            JSON_TYPE(JSON_EXTRACT(payload, '$.data.methodCode')) <> 'STRING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.methodCode')) = ''
+            OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.status')) <> 'STRING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.status')) <> 'SUCCEEDED'
+            OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.approvedAt')) <> 'STRING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.approvedAt'))
+                NOT REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$'
+        )
+   )
+   OR (
+        event_type = 'PAYMENT_REFUNDED'
+        AND (
+            JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundAmount'))
+                NOT IN ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')
+            OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.status')) <> 'STRING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.status')) <> 'REFUNDED'
+            OR JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundedAt')) <> 'STRING'
+            OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundedAt'))
+                NOT REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$'
+        )
+   );
+```
+
+6. 검증을 통과한 행만 `partition_key`와 `dedupe_key`를 채운다. `partition_key`는 유효한 `data.tradeUuid`를 사용한다. `PAYMENT_SUCCEEDED`의 `dedupe_key`는 유효한 `paymentUuid`, `PAYMENT_REFUNDED`의 `dedupe_key`는 유효한 `refundUuid`를 사용한다. 검증에 실패한 행은 값을 채우지 않는다.
 
 ```sql
 UPDATE outbox_event
 SET partition_key = JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))
 WHERE partition_key IS NULL
-  AND JSON_EXTRACT(payload, '$.data.tradeUuid') IS NOT NULL;
-```
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.tradeUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid')) <> ''
+  AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))) <> 'null'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
 
-5. `dedupe_key`는 현재 이벤트 규칙으로 채운다. `PAYMENT_SUCCEEDED`는 `paymentUuid`, `PAYMENT_REFUNDED`는 `refundUuid`를 사용한다. 다른 `event_type`이거나 식별자가 없으면 이후 단계를 중단한다.
-
-```sql
 UPDATE outbox_event
 SET dedupe_key = CONCAT(
         'PAYMENT_SUCCEEDED:',
         JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid')))
 WHERE dedupe_key IS NULL
   AND event_type = 'PAYMENT_SUCCEEDED'
-  AND JSON_EXTRACT(payload, '$.data.paymentUuid') IS NOT NULL;
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.paymentUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid')) <> ''
+  AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))) <> 'null'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
 
 UPDATE outbox_event
 SET dedupe_key = CONCAT(
@@ -364,13 +493,73 @@ SET dedupe_key = CONCAT(
         JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid')))
 WHERE dedupe_key IS NULL
   AND event_type = 'PAYMENT_REFUNDED'
-  AND JSON_EXTRACT(payload, '$.data.refundUuid') IS NOT NULL;
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid')) <> ''
+  AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid'))) <> 'null'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
 ```
 
-6. 제약조건을 적용하기 전에 보정 결과를 확인한다. 아래 조회가 한 건이라도 반환하면 NOT NULL, UNIQUE, CHECK를 적용하지 않는다.
+7. 이벤트 계약 검증을 통과하고 `partition_key`, `dedupe_key`가 채워진 미발행 행만 `PENDING`으로 바꿔 발행 대상으로 둔다. 검증에 실패한 미발행 행은 `status`를 비워 두고 자동 발행하지 않는다. 운영자가 확인·보정한 뒤 4단계부터 다시 검증한다.
 
 ```sql
-SELECT id, event_id, event_type, aggregate_type, status, partition_key, dedupe_key
+UPDATE outbox_event
+SET status = 'PENDING'
+WHERE published_at IS NULL
+  AND status IS NULL
+  AND partition_key IS NOT NULL
+  AND dedupe_key IS NOT NULL
+  AND aggregate_type = 'PAYMENT'
+  AND event_type IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventId')) = event_id
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.eventVersion')) IN ('INTEGER', 'UNSIGNED INTEGER')
+  AND JSON_EXTRACT(payload, '$.eventVersion') = 1
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.eventType')) = event_type
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.tradeUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.paymentUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.buyerUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.buyerUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.productUuid')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.productUuid'))
+        REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  AND aggregate_uuid = JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid'))
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.occurredAt')) = 'STRING'
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data')) = 'OBJECT'
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.amount')) IN ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')
+  AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.currencyCode')) = 'STRING'
+  AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.currencyCode')) <> ''
+  AND (
+        event_type <> 'PAYMENT_SUCCEEDED'
+        OR (
+            JSON_TYPE(JSON_EXTRACT(payload, '$.data.methodCode')) = 'STRING'
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.methodCode')) <> ''
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.status')) = 'SUCCEEDED'
+            AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.approvedAt')) = 'STRING'
+        )
+  )
+  AND (
+        event_type <> 'PAYMENT_REFUNDED'
+        OR (
+            JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundUuid')) = 'STRING'
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid'))
+                REGEXP '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+            AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundAmount'))
+                IN ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.status')) = 'REFUNDED'
+            AND JSON_TYPE(JSON_EXTRACT(payload, '$.data.refundedAt')) = 'STRING'
+        )
+  );
+```
+
+8. 검증과 데이터 보정이 끝난 뒤 제약조건을 적용하기 전에 결과를 다시 확인한다. 4단계와 5단계 조회를 다시 실행하고, 아래 조회도 실행한다. 한 건이라도 반환하면 NOT NULL, UNIQUE, CHECK를 적용하지 않는다. 실패한 미발행 행이 남아 있으면 운영자 보정 전에는 이후 단계를 진행하지 않는다.
+
+```sql
+SELECT id, event_id, event_type, aggregate_type, status, partition_key, dedupe_key, published_at
 FROM outbox_event
 WHERE partition_key IS NULL
    OR dedupe_key IS NULL
@@ -379,7 +568,14 @@ WHERE partition_key IS NULL
    OR aggregate_type <> 'PAYMENT'
    OR event_type NOT IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')
    OR status NOT IN ('PENDING', 'PUBLISHING', 'PUBLISHED', 'FAILED')
-   OR retry_count < 0;
+   OR retry_count < 0
+   OR (published_at IS NOT NULL AND status <> 'PUBLISHED')
+   OR (published_at IS NULL AND status <> 'PENDING');
+
+SELECT id, event_id, event_type, published_at
+FROM outbox_event
+WHERE published_at IS NULL
+  AND status IS NULL;
 
 SELECT dedupe_key, COUNT(*) AS duplicate_count
 FROM outbox_event
@@ -387,7 +583,7 @@ GROUP BY dedupe_key
 HAVING COUNT(*) > 1;
 ```
 
-7. 확인이 끝나면 컬럼을 현재 정의로 맞춘다.
+9. 확인이 끝나면 컬럼을 현재 정의로 맞춘다. 이 단계는 검증과 보정이 끝난 뒤에만 실행한다.
 
 ```sql
 ALTER TABLE outbox_event
@@ -397,7 +593,7 @@ ALTER TABLE outbox_event
     MODIFY COLUMN retry_count INT NOT NULL DEFAULT 0;
 ```
 
-8. 고유 키와 조회 인덱스를 추가한다. 이미 있으면 다시 만들지 않는다.
+10. 고유 키와 조회 인덱스를 추가한다. 이미 있으면 다시 만들지 않는다.
 
 ```sql
 ALTER TABLE outbox_event
@@ -406,7 +602,7 @@ ALTER TABLE outbox_event
     ADD KEY ix_outbox_partition_order (partition_key, id, status);
 ```
 
-9. CHECK 제약조건을 추가한다. 기존 행이 조건을 만족하지 않으면 이 단계에서 실패하므로, 실패한 제약은 데이터를 고친 뒤 다시 적용한다.
+11. CHECK 제약조건을 추가한다. 검증과 보정이 끝난 뒤에만 적용한다. 기존 행이 조건을 만족하지 않으면 이 단계에서 실패하므로, 실패한 제약은 데이터를 고친 뒤 다시 적용한다.
 
 ```sql
 ALTER TABLE outbox_event
@@ -431,14 +627,14 @@ ALTER TABLE outbox_event
         );
 ```
 
-10. 현재 선점 조회에 쓰지 않는 기존 인덱스가 있으면 제거한다.
+12. 현재 선점 조회에 쓰지 않는 기존 인덱스가 있으면 제거한다.
 
 ```sql
 ALTER TABLE outbox_event
     DROP INDEX ix_outbox_unpublished;
 ```
 
-11. `SHOW CREATE TABLE outbox_event` 결과가 현재 CREATE 정의와 같은지 확인한다. 테이블 주석은 필요하면 맞춘다.
+13. `SHOW CREATE TABLE outbox_event` 결과가 현재 CREATE 정의와 같은지 확인한다. 테이블 주석은 필요하면 맞춘다.
 
 ```sql
 ALTER TABLE outbox_event
