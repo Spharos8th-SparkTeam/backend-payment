@@ -33,7 +33,8 @@ jobs:
 
   Deploy-Dev:
     needs: CI-CD
-    if: github.ref_name == 'develop'
+    # Dev Kafka 구성 전까지 develop 자동 배포를 수행하지 않는다.
+    if: false
     runs-on: [self-hosted, Windows, X64]
 
     steps:
