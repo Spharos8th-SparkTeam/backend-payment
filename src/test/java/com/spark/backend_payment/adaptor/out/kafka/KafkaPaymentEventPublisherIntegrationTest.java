@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
@@ -36,9 +37,12 @@ import org.springframework.test.context.TestPropertySource;
 			"eureka.client.enabled=false",
 			"spring.cloud.config.enabled=false",
 			"spring.cloud.config.import-check.enabled=false",
-			"payment.events.outbox.scheduler-enabled=false"
+			"payment.events.outbox.scheduler-enabled=false",
+			"payment.events.topic=" + KafkaPaymentEventPublisherIntegrationTest.TEST_TOPIC
 		})
 class KafkaPaymentEventPublisherIntegrationTest {
+
+	static final String TEST_TOPIC = "payment.events.publisher-it";
 
 	@Autowired
 	private KafkaPaymentEventPublisher kafkaPaymentEventPublisher;
@@ -46,18 +50,21 @@ class KafkaPaymentEventPublisherIntegrationTest {
 	@Autowired
 	private KafkaTemplate<String, String> kafkaTemplate;
 
+	@Value("${payment.events.topic}")
+	private String paymentEventTopic;
+
 	@Test
 	@DisplayName("실제 Broker ACK 이후에 발행 성공으로 판단하고 tradeUuid key로 전달한다")
 	void publishesAfterBrokerAck() throws Exception {
 		String bootstrap = bootstrapServers(
 				kafkaTemplate.getProducerFactory().getConfigurationProperties().get("bootstrap.servers"));
-		ensureTopic(bootstrap);
+		ensureTopic(bootstrap, paymentEventTopic);
 
 		String key = UUID.randomUUID().toString();
 		String payload = "{\"eventId\":\"" + UUID.randomUUID() + "\",\"eventType\":\"PAYMENT_SUCCEEDED\"}";
 
 		try (KafkaConsumer<String, String> consumer = consumer(bootstrap)) {
-			consumer.subscribe(List.of("payment.events"));
+			consumer.subscribe(List.of(paymentEventTopic));
 			long assignDeadline = System.currentTimeMillis() + 10_000;
 			while (consumer.assignment().isEmpty() && System.currentTimeMillis() < assignDeadline) {
 				consumer.poll(Duration.ofMillis(200));
@@ -69,7 +76,8 @@ class KafkaPaymentEventPublisherIntegrationTest {
 			ConsumerRecord<String, String> matched = awaitRecord(consumer, key);
 			assertThat(matched.key()).isEqualTo(key);
 			assertThat(matched.value()).isEqualTo(payload);
-			assertThat(matched.topic()).isEqualTo("payment.events");
+			assertThat(paymentEventTopic).isEqualTo(TEST_TOPIC);
+			assertThat(matched.topic()).isEqualTo(paymentEventTopic);
 		}
 	}
 
@@ -96,14 +104,14 @@ class KafkaPaymentEventPublisherIntegrationTest {
 		return String.join(",", addresses);
 	}
 
-	private static void ensureTopic(String bootstrap) throws Exception {
+	private static void ensureTopic(String bootstrap, String topic) throws Exception {
 		Properties properties = new Properties();
 		properties.put("bootstrap.servers", bootstrap);
 		try (AdminClient admin = AdminClient.create(properties)) {
 			try {
-				admin.createTopics(List.of(new NewTopic("payment.events", 1, (short) 1))).all().get();
+				admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get();
 			} catch (Exception ignored) {
-				// 이미 존재하는 토픽은 재사용한다.
+				// 이미 존재하는 테스트 토픽은 재사용한다.
 			}
 		}
 	}

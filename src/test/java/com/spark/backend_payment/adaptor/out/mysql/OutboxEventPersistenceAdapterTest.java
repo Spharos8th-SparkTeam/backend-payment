@@ -85,6 +85,62 @@ class OutboxEventPersistenceAdapterTest {
 	}
 
 	@Test
+	@DisplayName("재선점 이후 이전 작업자의 늦은 성공 결과는 반영되지 않는다")
+	void rejectsStaleSuccessAfterReclaim() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+		ClaimedOutboxEvent first =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+
+		Instant afterLease = NOW.plusSeconds(46);
+		ClaimedOutboxEvent second =
+				outboxEventPersistenceAdapter.claimNext("worker-b", afterLease, LEASE).orElseThrow();
+
+		assertThat(outboxEventPersistenceAdapter.markPublished(
+						first.eventId(), first.claimToken(), afterLease))
+				.isFalse();
+
+		OutboxEventEntity stored =
+				outboxEventJpaRepository.findByEventId(event.getEventId().toString()).orElseThrow();
+		assertThat(stored.getStatus()).isEqualTo(OutboxEventStatus.PUBLISHING);
+		assertThat(stored.getClaimToken()).isEqualTo(second.claimToken().toString());
+		assertThat(stored.getRetryCount()).isEqualTo(second.retryCount());
+		assertThat(stored.getPublishedAt()).isNull();
+		assertThat(outboxEventPersistenceAdapter.markPublished(
+						second.eventId(), second.claimToken(), afterLease))
+				.isTrue();
+		assertThat(statusOf(event.getEventId())).isEqualTo(OutboxEventStatus.PUBLISHED);
+	}
+
+	@Test
+	@DisplayName("재선점 이후 이전 작업자의 늦은 실패 결과는 반영되지 않는다")
+	void rejectsStaleFailureAfterReclaim() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+		ClaimedOutboxEvent first =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+
+		Instant afterLease = NOW.plusSeconds(46);
+		ClaimedOutboxEvent second =
+				outboxEventPersistenceAdapter.claimNext("worker-b", afterLease, LEASE).orElseThrow();
+
+		assertThat(outboxEventPersistenceAdapter.markPublishFailed(
+						first.eventId(), first.claimToken(), afterLease, "stale failure"))
+				.isFalse();
+
+		OutboxEventEntity stored =
+				outboxEventJpaRepository.findByEventId(event.getEventId().toString()).orElseThrow();
+		assertThat(stored.getStatus()).isEqualTo(OutboxEventStatus.PUBLISHING);
+		assertThat(stored.getClaimToken()).isEqualTo(second.claimToken().toString());
+		assertThat(stored.getRetryCount()).isEqualTo(second.retryCount());
+		assertThat(stored.getLastError()).isNull();
+		assertThat(outboxEventPersistenceAdapter.markPublished(
+						second.eventId(), second.claimToken(), afterLease))
+				.isTrue();
+		assertThat(statusOf(event.getEventId())).isEqualTo(OutboxEventStatus.PUBLISHED);
+	}
+
+	@Test
 	@DisplayName("Lease가 만료된 늦은 결과는 새 claim 상태를 바꾸지 않는다")
 	void rejectsResultAfterLeaseExpiryAndNewClaim() {
 		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");

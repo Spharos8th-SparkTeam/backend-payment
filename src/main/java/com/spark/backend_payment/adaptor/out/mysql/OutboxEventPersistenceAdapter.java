@@ -108,62 +108,113 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 
 	@Override
 	public boolean markPublished(UUID eventId, UUID claimToken, Instant now) {
-		Optional<OutboxEventEntity> found = outboxEventJpaRepository.findByEventId(eventId.toString());
-		if (found.isEmpty()) {
-			return false;
+		entityManager.flush();
+		Optional<OutboxEventEntity> managed = outboxEventJpaRepository.findByEventId(eventId.toString());
+		int updated = entityManager
+				.createNativeQuery(
+						"""
+						UPDATE outbox_event
+						SET status = 'PUBLISHED',
+						    published_at = :now,
+						    claimed_by = NULL,
+						    claim_token = NULL,
+						    claimed_until = NULL
+						WHERE event_id = :eventId
+						  AND status = 'PUBLISHING'
+						  AND claim_token = :claimToken
+						  AND claimed_until IS NOT NULL
+						  AND claimed_until >= :now
+						""")
+				.setParameter("now", Timestamp.from(now))
+				.setParameter("eventId", eventId.toString())
+				.setParameter("claimToken", claimToken.toString())
+				.executeUpdate();
+		if (updated == 1) {
+			managed.ifPresent(entity -> entity.markPublished(now));
+			entityManager.flush();
 		}
-		OutboxEventEntity entity = found.get();
-		if (!ownsActiveClaim(entity, claimToken, now)) {
-			return false;
-		}
-		entity.markPublished(now);
-		outboxEventJpaRepository.saveAndFlush(entity);
-		return true;
+		return updated == 1;
 	}
 
 	@Override
 	public boolean markPublishFailed(UUID eventId, UUID claimToken, Instant now, String errorMessage) {
-		Optional<OutboxEventEntity> found = outboxEventJpaRepository.findByEventId(eventId.toString());
-		if (found.isEmpty()) {
-			return false;
+		entityManager.flush();
+		Optional<OutboxEventEntity> managed = outboxEventJpaRepository.findByEventId(eventId.toString());
+		int updated = entityManager
+				.createNativeQuery(
+						"""
+						UPDATE outbox_event
+						SET status = CASE
+						        WHEN retry_count + 1 >= :maxRetry THEN 'FAILED'
+						        ELSE 'PENDING'
+						    END,
+						    next_retry_at = CASE
+						        WHEN retry_count + 1 >= :maxRetry THEN NULL
+						        ELSE TIMESTAMPADD(
+						            SECOND,
+						            LEAST(CAST(POWER(2, retry_count + 1) AS SIGNED), 300),
+						            :now)
+						    END,
+						    last_error = :errorMessage,
+						    published_at = NULL,
+						    claimed_by = NULL,
+						    claim_token = NULL,
+						    claimed_until = NULL,
+						    retry_count = retry_count + 1
+						WHERE event_id = :eventId
+						  AND status = 'PUBLISHING'
+						  AND claim_token = :claimToken
+						  AND claimed_until IS NOT NULL
+						  AND claimed_until >= :now
+						""")
+				.setParameter("maxRetry", OutboxEvent.MAX_RETRY_COUNT)
+				.setParameter("now", Timestamp.from(now))
+				.setParameter("errorMessage", truncate(errorMessage))
+				.setParameter("eventId", eventId.toString())
+				.setParameter("claimToken", claimToken.toString())
+				.executeUpdate();
+		if (updated == 1) {
+			managed.ifPresent(entity -> applyPublishFailure(entity, now, errorMessage));
+			entityManager.flush();
 		}
-		OutboxEventEntity entity = found.get();
-		if (!ownsActiveClaim(entity, claimToken, now)) {
-			return false;
-		}
+		return updated == 1;
+	}
+
+	private void applyPublishFailure(OutboxEventEntity entity, Instant now, String errorMessage) {
 		int retryCount = entity.getRetryCount() + 1;
-		String error = truncate(errorMessage);
 		if (retryCount >= OutboxEvent.MAX_RETRY_COUNT) {
-			entity.markFailed(retryCount, error);
-		} else {
-			long delaySeconds = Math.min(1L << retryCount, 300L);
-			entity.markRetry(retryCount, now.plusSeconds(delaySeconds), error);
+			entity.markFailed(retryCount, truncate(errorMessage));
+			return;
 		}
-		outboxEventJpaRepository.saveAndFlush(entity);
-		return true;
+		long delaySeconds = Math.min(1L << retryCount, 300);
+		entity.markRetry(retryCount, now.plusSeconds(delaySeconds), truncate(errorMessage));
 	}
 
 	@Override
 	public int reopenFailed(UUID eventId) {
+		entityManager.flush();
 		Optional<OutboxEventEntity> found = outboxEventJpaRepository.findByEventId(eventId.toString());
 		if (found.isEmpty()) {
 			return 0;
 		}
 		OutboxEventEntity entity = found.get();
-		if (entity.getStatus() != OutboxEventStatus.FAILED || entity.getPublishedAt() != null) {
+		Number reopenable = (Number) entityManager
+				.createNativeQuery(
+						"""
+						SELECT COUNT(*)
+						FROM outbox_event
+						WHERE event_id = :eventId
+						  AND status = 'FAILED'
+						  AND published_at IS NULL
+						""")
+				.setParameter("eventId", eventId.toString())
+				.getSingleResult();
+		if (reopenable.intValue() != 1) {
 			return 0;
 		}
 		entity.reopen();
 		outboxEventJpaRepository.saveAndFlush(entity);
 		return 1;
-	}
-
-	private static boolean ownsActiveClaim(OutboxEventEntity entity, UUID claimToken, Instant now) {
-		return entity.getStatus() == OutboxEventStatus.PUBLISHING
-				&& entity.getClaimToken() != null
-				&& entity.getClaimToken().equals(claimToken.toString())
-				&& entity.getClaimedUntil() != null
-				&& !entity.getClaimedUntil().isBefore(now);
 	}
 
 	private static String truncate(String value) {

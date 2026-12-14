@@ -169,7 +169,7 @@ Scheduler가 다시 선점하면 기존 `eventId`와 payload로 발행한다. �
 
 ## 스키마 적용
 
-SQL은 사용자가 직접 실행한다. 기존 결제 데이터에 대한 소급 이벤트는 만들지 않는다.
+SQL은 사용자가 직접 실행한다. 이 문서는 절차만 적으며, 애플리케이션이 Dev/Prod DB를 변경하지 않는다. 기존 결제 데이터에 대한 소급 이벤트는 만들지 않는다.
 
 MySQL 버전 확인:
 
@@ -179,9 +179,48 @@ SELECT VERSION();
 
 `SELECT ... FOR UPDATE SKIP LOCKED`를 사용하므로 MySQL 8.0.1 이상이 필요하다.
 
-현재 결제 DB에 `outbox_event`가 없다고 가정하지 않는다. 적용 전에 테이블 존재 여부와 컬럼을 확인한다. 기존 테이블이 있는 DB에 `payment-current.sql` 전체를 다시 실행하지 않는다. 테이블이 없으면 아래 CREATE를 사용한다.
+현재 결제 DB에 `outbox_event`가 없다고 가정하지 않는다. 적용 전에 테이블 존재 여부와 컬럼을 확인한다. 기존 테이블이 있는 DB에 `payment-current.sql` 전체를 다시 실행하지 않는다.
+
+```sql
+SHOW TABLES LIKE 'outbox_event';
+SHOW CREATE TABLE outbox_event;
+SHOW COLUMNS FROM outbox_event;
+SHOW INDEX FROM outbox_event;
+SELECT COUNT(*) AS outbox_row_count FROM outbox_event;
+```
+
+### 기존 DDL과 현재 스키마
+
+`develop`의 기존 `outbox_event`는 다음 컬럼만 가진다.
+
+- `id`, `event_id`, `aggregate_type`, `aggregate_uuid`, `event_type`, `payload`, `occurred_at`, `published_at`
+- 기본 키 `id`, 고유 키 `uk_outbox_event(event_id)`
+- 인덱스 `ix_outbox_unpublished(published_at, id)`
+- 테이블 주석: `결제 성공, 실패, 취소 아웃박스`
+
+현재 Entity와 `docs/database/payment-current.sql`은 발행 선점에 필요한 컬럼을 추가한다.
+
+- `partition_key` CHAR(36) NOT NULL
+- `dedupe_key` VARCHAR(120) NOT NULL
+- `status` VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+- `retry_count` INT NOT NULL DEFAULT 0
+- `next_retry_at` DATETIME(6) NULL
+- `last_error` VARCHAR(500) NULL
+- `claimed_by` VARCHAR(64) NULL
+- `claim_token` CHAR(36) NULL
+- `claimed_until` DATETIME(6) NULL
+- 고유 키 `uk_outbox_dedupe(dedupe_key)`
+- CHECK `ck_outbox_status`, `ck_outbox_retry_count`, `ck_outbox_aggregate_type`, `ck_outbox_event_type`, `ck_outbox_published_consistency`
+- 인덱스 `ix_outbox_claim(status, next_retry_at, claimed_until, id)`, `ix_outbox_partition_order(partition_key, id, status)`
+- 테이블 주석: `결제 성공, 환불 완료 아웃박스`
+
+기존 인덱스 `ix_outbox_unpublished`는 현재 선점 조회에 사용하지 않는다.
 
 `processed_event`는 현재 결제 서비스의 이벤트 발행 경로에서 사용하지 않는다. 발행 기능 기동에 필수는 아니며, Consumer 측 멱등 저장이 필요할 때 생성한다.
+
+### 테이블이 없는 경우
+
+아래 CREATE로 `outbox_event`를 만든다. `processed_event`가 없고 Consumer 멱등 저장이 필요하면 그다음 CREATE를 실행한다.
 
 ```sql
 CREATE TABLE outbox_event (
@@ -240,6 +279,170 @@ CREATE TABLE processed_event (
 
     PRIMARY KEY (event_id)
 ) COMMENT='거래 취소에 따른 결제 취소 이벤트의 멱등 키';
+```
+
+### 테이블이 비어 있는 경우
+
+행이 없고 보존할 데이터가 없음을 확인한 뒤에만 교체한다.
+
+```sql
+SELECT COUNT(*) AS outbox_row_count FROM outbox_event;
+```
+
+`outbox_row_count`가 0일 때만 기존 테이블을 제거하고 현재 CREATE를 실행한다.
+
+```sql
+DROP TABLE outbox_event;
+```
+
+그다음 위 `CREATE TABLE outbox_event`를 실행한다. 행이 하나라도 있으면 DROP하지 않고 아래 데이터 보정 절차를 사용한다.
+
+### 테이블에 데이터가 있는 경우
+
+기존 행을 유지한 채 컬럼을 추가하고 보정한 뒤 제약조건과 인덱스를 적용한다. 중간 단계에서 실패하면 이후 단계를 진행하지 않는다.
+
+1. 현재 컬럼과 행 수를 기록한다. 이미 현재 스키마와 같으면 이후 단계를 실행하지 않는다.
+
+2. 없는 컬럼만 NULL 허용으로 추가한다. 기존 행이 있으므로 처음부터 NOT NULL로 추가하지 않는다.
+
+```sql
+ALTER TABLE outbox_event
+    ADD COLUMN partition_key CHAR(36) NULL,
+    ADD COLUMN dedupe_key VARCHAR(120) NULL,
+    ADD COLUMN status VARCHAR(20) NULL,
+    ADD COLUMN retry_count INT NULL,
+    ADD COLUMN next_retry_at DATETIME(6) NULL,
+    ADD COLUMN last_error VARCHAR(500) NULL,
+    ADD COLUMN claimed_by VARCHAR(64) NULL,
+    ADD COLUMN claim_token CHAR(36) NULL,
+    ADD COLUMN claimed_until DATETIME(6) NULL;
+```
+
+이미 있는 컬럼은 추가하지 않는다.
+
+3. 기존 행의 상태를 보정한다. `published_at`이 있으면 `PUBLISHED`, 없으면 `PENDING`으로 둔다. 발행 중이던 행은 이 기능 이전에 없으므로 claim 컬럼은 비운다.
+
+```sql
+UPDATE outbox_event
+SET status = CASE
+        WHEN published_at IS NOT NULL THEN 'PUBLISHED'
+        ELSE 'PENDING'
+    END,
+    retry_count = COALESCE(retry_count, 0),
+    next_retry_at = NULL,
+    last_error = NULL,
+    claimed_by = NULL,
+    claim_token = NULL,
+    claimed_until = NULL
+WHERE status IS NULL
+   OR retry_count IS NULL;
+```
+
+4. `partition_key`는 payload의 `data.tradeUuid`로 채운다. 값이 없으면 이후 단계를 중단하고 행을 직접 확인한다.
+
+```sql
+UPDATE outbox_event
+SET partition_key = JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.tradeUuid'))
+WHERE partition_key IS NULL
+  AND JSON_EXTRACT(payload, '$.data.tradeUuid') IS NOT NULL;
+```
+
+5. `dedupe_key`는 현재 이벤트 규칙으로 채운다. `PAYMENT_SUCCEEDED`는 `paymentUuid`, `PAYMENT_REFUNDED`는 `refundUuid`를 사용한다. 다른 `event_type`이거나 식별자가 없으면 이후 단계를 중단한다.
+
+```sql
+UPDATE outbox_event
+SET dedupe_key = CONCAT(
+        'PAYMENT_SUCCEEDED:',
+        JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.paymentUuid')))
+WHERE dedupe_key IS NULL
+  AND event_type = 'PAYMENT_SUCCEEDED'
+  AND JSON_EXTRACT(payload, '$.data.paymentUuid') IS NOT NULL;
+
+UPDATE outbox_event
+SET dedupe_key = CONCAT(
+        'PAYMENT_REFUNDED:',
+        JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.refundUuid')))
+WHERE dedupe_key IS NULL
+  AND event_type = 'PAYMENT_REFUNDED'
+  AND JSON_EXTRACT(payload, '$.data.refundUuid') IS NOT NULL;
+```
+
+6. 제약조건을 적용하기 전에 보정 결과를 확인한다. 아래 조회가 한 건이라도 반환하면 NOT NULL, UNIQUE, CHECK를 적용하지 않는다.
+
+```sql
+SELECT id, event_id, event_type, aggregate_type, status, partition_key, dedupe_key
+FROM outbox_event
+WHERE partition_key IS NULL
+   OR dedupe_key IS NULL
+   OR status IS NULL
+   OR retry_count IS NULL
+   OR aggregate_type <> 'PAYMENT'
+   OR event_type NOT IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')
+   OR status NOT IN ('PENDING', 'PUBLISHING', 'PUBLISHED', 'FAILED')
+   OR retry_count < 0;
+
+SELECT dedupe_key, COUNT(*) AS duplicate_count
+FROM outbox_event
+GROUP BY dedupe_key
+HAVING COUNT(*) > 1;
+```
+
+7. 확인이 끝나면 컬럼을 현재 정의로 맞춘다.
+
+```sql
+ALTER TABLE outbox_event
+    MODIFY COLUMN partition_key CHAR(36) NOT NULL,
+    MODIFY COLUMN dedupe_key VARCHAR(120) NOT NULL,
+    MODIFY COLUMN status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    MODIFY COLUMN retry_count INT NOT NULL DEFAULT 0;
+```
+
+8. 고유 키와 조회 인덱스를 추가한다. 이미 있으면 다시 만들지 않는다.
+
+```sql
+ALTER TABLE outbox_event
+    ADD UNIQUE KEY uk_outbox_dedupe (dedupe_key),
+    ADD KEY ix_outbox_claim (status, next_retry_at, claimed_until, id),
+    ADD KEY ix_outbox_partition_order (partition_key, id, status);
+```
+
+9. CHECK 제약조건을 추가한다. 기존 행이 조건을 만족하지 않으면 이 단계에서 실패하므로, 실패한 제약은 데이터를 고친 뒤 다시 적용한다.
+
+```sql
+ALTER TABLE outbox_event
+    ADD CONSTRAINT ck_outbox_status
+        CHECK (status IN ('PENDING', 'PUBLISHING', 'PUBLISHED', 'FAILED')),
+    ADD CONSTRAINT ck_outbox_retry_count
+        CHECK (retry_count >= 0),
+    ADD CONSTRAINT ck_outbox_aggregate_type
+        CHECK (aggregate_type = 'PAYMENT'),
+    ADD CONSTRAINT ck_outbox_event_type
+        CHECK (event_type IN ('PAYMENT_SUCCEEDED', 'PAYMENT_REFUNDED')),
+    ADD CONSTRAINT ck_outbox_published_consistency
+        CHECK (
+            (status = 'PUBLISHED' AND published_at IS NOT NULL
+                AND claim_token IS NULL AND claimed_by IS NULL AND claimed_until IS NULL)
+            OR
+            (status = 'PUBLISHING' AND published_at IS NULL
+                AND claim_token IS NOT NULL AND claimed_by IS NOT NULL AND claimed_until IS NOT NULL)
+            OR
+            (status IN ('PENDING', 'FAILED') AND published_at IS NULL
+                AND claim_token IS NULL AND claimed_by IS NULL AND claimed_until IS NULL)
+        );
+```
+
+10. 현재 선점 조회에 쓰지 않는 기존 인덱스가 있으면 제거한다.
+
+```sql
+ALTER TABLE outbox_event
+    DROP INDEX ix_outbox_unpublished;
+```
+
+11. `SHOW CREATE TABLE outbox_event` 결과가 현재 CREATE 정의와 같은지 확인한다. 테이블 주석은 필요하면 맞춘다.
+
+```sql
+ALTER TABLE outbox_event
+    COMMENT = '결제 성공, 환불 완료 아웃박스';
 ```
 
 ### payment_test
