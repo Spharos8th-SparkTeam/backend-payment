@@ -16,6 +16,8 @@
 
 발행 이벤트는 `PAYMENT_SUCCEEDED`, `PAYMENT_REFUNDED`만 사용한다.
 
+`PAYMENT_FAILED`, `PAYMENT_EXPIRED`, `PAYMENT_CANCELED`는 발행하지 않는다. 구매 서비스는 재결제 여부를 결제 상세 `status`로 판단한다. Session 만료는 `CANCELED`로 저장되므로 상세 조회의 `FAILED`, `CANCELED`가 재결제 가능 상태다. 같은 거래의 이벤트 순서는 message key `tradeUuid`로 유지하고, Transactional Outbox 발행·재시도 정책은 그대로 둔다.
+
 ### PAYMENT_SUCCEEDED
 
 실제 결제 상태가 `PROCESSING`에서 `SUCCEEDED`로 전이된 경우에만 기록한다.
