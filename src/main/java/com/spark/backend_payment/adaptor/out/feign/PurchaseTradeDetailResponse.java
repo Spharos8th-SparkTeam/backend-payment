@@ -11,6 +11,7 @@ public record PurchaseTradeDetailResponse(
 		UUID buyerId,
 		String phase,
 		String paymentStatus,
+		UUID paymentUuid,
 		String productTitle,
 		BigDecimal productPriceAmount,
 		BigDecimal deliveryFeeAmount,
