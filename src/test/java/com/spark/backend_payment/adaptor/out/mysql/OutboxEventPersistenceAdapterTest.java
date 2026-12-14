@@ -235,6 +235,102 @@ class OutboxEventPersistenceAdapterTest {
 	}
 
 	@Test
+	@DisplayName("Lease 만료 전에는 다른 작업자가 같은 이벤트를 선점하지 못한다")
+	void doesNotReclaimBeforeLeaseExpires() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+		ClaimedOutboxEvent claimed =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+
+		assertThat(outboxEventPersistenceAdapter.claimNext("worker-b", NOW.plusSeconds(44), LEASE))
+				.isEmpty();
+		assertThat(outboxEventPersistenceAdapter.claimNext("worker-b", NOW.plus(LEASE), LEASE))
+				.isEmpty();
+		assertThat(statusOf(event.getEventId())).isEqualTo(OutboxEventStatus.PUBLISHING);
+		assertThat(outboxEventJpaRepository
+						.findByEventId(event.getEventId().toString())
+						.orElseThrow()
+						.getClaimToken())
+				.isEqualTo(claimed.claimToken().toString());
+	}
+
+	@Test
+	@DisplayName("Lease 만료 후에는 같은 eventId와 payload로 재선점한다")
+	void reclaimsAfterLeaseExpires() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+		ClaimedOutboxEvent first =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+
+		ClaimedOutboxEvent second = outboxEventPersistenceAdapter
+				.claimNext("worker-b", NOW.plusSeconds(46), LEASE)
+				.orElseThrow();
+
+		assertThat(second.eventId()).isEqualTo(first.eventId());
+		assertThat(second.payload()).isEqualTo(first.payload());
+		assertThat(second.claimToken()).isNotEqualTo(first.claimToken());
+		assertThat(second.retryCount()).isEqualTo(1);
+		assertThat(second.publishRequired()).isTrue();
+	}
+
+	@Test
+	@DisplayName("재시도 예정 시각 이전에는 발행 대상으로 선점하지 않는다")
+	void doesNotClaimBeforeNextRetryAt() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+		ClaimedOutboxEvent claimed =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+		outboxEventPersistenceAdapter.markPublishFailed(
+				claimed.eventId(), claimed.claimToken(), NOW, "temporary");
+
+		OutboxEventEntity stored =
+				outboxEventJpaRepository.findByEventId(event.getEventId().toString()).orElseThrow();
+		assertThat(stored.getStatus()).isEqualTo(OutboxEventStatus.PENDING);
+		assertThat(stored.getRetryCount()).isEqualTo(1);
+		assertThat(stored.getNextRetryAt()).isEqualTo(NOW.plusSeconds(2));
+
+		assertThat(outboxEventPersistenceAdapter.claimNext("worker-b", NOW.plusSeconds(1), LEASE))
+				.isEmpty();
+		assertThat(statusOf(event.getEventId())).isEqualTo(OutboxEventStatus.PENDING);
+	}
+
+	@Test
+	@DisplayName("재시도 예정 시각 이후에는 같은 이벤트를 다시 선점한다")
+	void claimsAfterNextRetryAt() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+		ClaimedOutboxEvent claimed =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+		outboxEventPersistenceAdapter.markPublishFailed(
+				claimed.eventId(), claimed.claimToken(), NOW, "temporary");
+
+		ClaimedOutboxEvent retried = outboxEventPersistenceAdapter
+				.claimNext("worker-b", NOW.plusSeconds(2), LEASE)
+				.orElseThrow();
+		assertThat(retried.eventId()).isEqualTo(event.getEventId());
+		assertThat(retried.payload()).isEqualTo(event.getPayload());
+		assertThat(retried.retryCount()).isEqualTo(1);
+	}
+
+	@Test
+	@DisplayName("Instant 저장값과 Native Query 비교 기준이 같은 시각을 가리킨다")
+	void keepsStoredInstantAlignedWithClaimComparison() {
+		OutboxEvent event = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(event);
+
+		OutboxEventEntity inserted =
+				outboxEventJpaRepository.findByEventId(event.getEventId().toString()).orElseThrow();
+		assertThat(inserted.getOccurredAt()).isEqualTo(NOW);
+
+		outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+		OutboxEventEntity claimed =
+				outboxEventJpaRepository.findByEventId(event.getEventId().toString()).orElseThrow();
+		assertThat(claimed.getClaimedUntil()).isEqualTo(NOW.plus(LEASE));
+		assertThat(outboxEventPersistenceAdapter.claimNext("worker-b", NOW.plusSeconds(30), LEASE))
+				.isEmpty();
+	}
+
+	@Test
 	@DisplayName("동시에 선점하면 한 이벤트는 한 작업자만 가져간다")
 	@Transactional(propagation = Propagation.NOT_SUPPORTED)
 	void claimsEventOnceUnderConcurrency() throws Exception {
