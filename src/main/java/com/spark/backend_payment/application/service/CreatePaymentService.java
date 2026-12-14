@@ -515,7 +515,10 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			previousPaymentUuid = previousPaymentUuid(trade.paymentUuid(), payment.getPaymentUuid());
 			assertPreviousPaymentRebindable(previousPaymentUuid);
 		} catch (BusinessException exception) {
-			cleanupUnboundCheckout(payment);
+			// 거래 재조회 장애는 바인딩 거절이 아니므로 Session을 유지하고 동일 키 재시도를 허용한다.
+			if (exception.getErrorCode() != ErrorCode.PURCHASE_SERVICE_UNAVAILABLE) {
+				cleanupUnboundCheckout(payment);
+			}
 			throw exception;
 		}
 
@@ -541,21 +544,21 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			}
 		}
 
-		if (boundToCurrentPayment(command, payment.getPaymentUuid())) {
+		if (confirmedBoundToCurrentPayment(command, payment.getPaymentUuid())) {
 			return;
 		}
-		cleanupUnboundCheckout(payment);
+		// 재시도 이후에도 연결이 확인되지 않으면 거절로 보지 않고 Session을 유지한다.
 		throw lastUnavailable == null
 				? new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE)
 				: lastUnavailable;
 	}
 
-	private boolean boundToCurrentPayment(CreatePaymentCommand command, UUID paymentUuid) {
+	private boolean confirmedBoundToCurrentPayment(CreatePaymentCommand command, UUID paymentUuid) {
 		try {
 			TradeSnapshot latest = loadPayableTrade(command);
 			return paymentUuid.equals(latest.paymentUuid());
 		} catch (BusinessException exception) {
-			return false;
+			throw new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE);
 		}
 	}
 
