@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.spark.backend_payment.application.port.out.event.PaymentEventPublishResult;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
@@ -48,9 +49,8 @@ class KafkaPaymentEventPublisherIntegrationTest {
 	@Test
 	@DisplayName("실제 Broker ACK 이후에 발행 성공으로 판단하고 tradeUuid key로 전달한다")
 	void publishesAfterBrokerAck() throws Exception {
-		String bootstrap = kafkaTemplate.getProducerFactory().getConfigurationProperties()
-				.get("bootstrap.servers")
-				.toString();
+		String bootstrap = bootstrapServers(
+				kafkaTemplate.getProducerFactory().getConfigurationProperties().get("bootstrap.servers"));
 		ensureTopic(bootstrap);
 
 		String key = UUID.randomUUID().toString();
@@ -58,7 +58,10 @@ class KafkaPaymentEventPublisherIntegrationTest {
 
 		try (KafkaConsumer<String, String> consumer = consumer(bootstrap)) {
 			consumer.subscribe(List.of("payment.events"));
-			consumer.poll(Duration.ofMillis(500));
+			long assignDeadline = System.currentTimeMillis() + 10_000;
+			while (consumer.assignment().isEmpty() && System.currentTimeMillis() < assignDeadline) {
+				consumer.poll(Duration.ofMillis(200));
+			}
 
 			PaymentEventPublishResult result = kafkaPaymentEventPublisher.publish(key, payload);
 			assertThat(result.acknowledged()).isTrue();
@@ -68,6 +71,29 @@ class KafkaPaymentEventPublisherIntegrationTest {
 			assertThat(matched.value()).isEqualTo(payload);
 			assertThat(matched.topic()).isEqualTo("payment.events");
 		}
+	}
+
+	static String bootstrapServers(Object configured) {
+		if (configured instanceof Iterable<?> servers) {
+			return joinBootstrapServers(servers);
+		}
+		if (configured instanceof Object[] servers) {
+			return joinBootstrapServers(List.of(servers));
+		}
+		if (configured == null) {
+			return "";
+		}
+		return configured.toString();
+	}
+
+	private static String joinBootstrapServers(Iterable<?> servers) {
+		List<String> addresses = new ArrayList<>();
+		for (Object server : servers) {
+			if (server != null && !server.toString().isBlank()) {
+				addresses.add(server.toString().trim());
+			}
+		}
+		return String.join(",", addresses);
 	}
 
 	private static void ensureTopic(String bootstrap) throws Exception {
