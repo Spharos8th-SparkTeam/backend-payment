@@ -9,9 +9,11 @@ import com.spark.backend_payment.domain.model.OutboxEvent;
 import com.spark.backend_payment.domain.model.OutboxEventStatus;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
-import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -65,7 +67,7 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 		@SuppressWarnings("unchecked")
 		List<Number> ids = entityManager
 				.createNativeQuery(CLAIM_SQL)
-				.setParameter("now", Timestamp.from(now))
+				.setParameter("now", utcDateTime(now))
 				.getResultList();
 		if (ids.isEmpty()) {
 			return Optional.empty();
@@ -74,6 +76,13 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 		Long id = ids.get(0).longValue();
 		OutboxEventEntity entity = entityManager.find(OutboxEventEntity.class, id, LockModeType.PESSIMISTIC_WRITE);
 		if (entity == null) {
+			return Optional.empty();
+		}
+
+		// Native 비교가 어긋나도 Entity Lease가 남아 있으면 다시 선점하지 않는다.
+		if (entity.getStatus() == OutboxEventStatus.PUBLISHING
+				&& entity.getClaimedUntil() != null
+				&& !entity.getClaimedUntil().isBefore(now)) {
 			return Optional.empty();
 		}
 
@@ -125,7 +134,7 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 						  AND claimed_until IS NOT NULL
 						  AND claimed_until >= :now
 						""")
-				.setParameter("now", Timestamp.from(now))
+				.setParameter("now", utcDateTime(now))
 				.setParameter("eventId", eventId.toString())
 				.setParameter("claimToken", claimToken.toString())
 				.executeUpdate();
@@ -168,7 +177,7 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 						  AND claimed_until >= :now
 						""")
 				.setParameter("maxRetry", OutboxEvent.MAX_RETRY_COUNT)
-				.setParameter("now", Timestamp.from(now))
+				.setParameter("now", utcDateTime(now))
 				.setParameter("errorMessage", truncate(errorMessage))
 				.setParameter("eventId", eventId.toString())
 				.setParameter("claimToken", claimToken.toString())
@@ -215,6 +224,14 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 		entity.reopen();
 		outboxEventJpaRepository.saveAndFlush(entity);
 		return 1;
+	}
+
+	private static final DateTimeFormatter UTC_DATE_TIME =
+			DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS");
+
+	// Instant는 UTC DATETIME으로 저장된다. 문자열로 비교해 JDBC 시간대 변환을 피한다.
+	private static String utcDateTime(Instant instant) {
+		return LocalDateTime.ofInstant(instant, ZoneOffset.UTC).format(UTC_DATE_TIME);
 	}
 
 	private static String truncate(String value) {
