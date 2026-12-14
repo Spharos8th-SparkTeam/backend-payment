@@ -169,9 +169,10 @@ WHERE payment_uuid = '<payment_uuid>';
 - 구매 서비스 연동 및 구매 상태 검증
 - 부분 환불
 - 전체 환불 이력 조회 API
-- Outbox
 - 배치 기반 정합성 복구
 - 관리자 복구 API
 - 환경변수 기반 환불 API 차단
+
+환불 성공 확정 시 `PAYMENT_REFUNDED` Outbox 이벤트는 같은 트랜잭션에서 저장한다. 상세는 `docs/payment-events.md`를 참고한다.
 
 구매 서비스 거래 상태 검증 및 환불 결과 연동은 운영 공개 전 필수 후속 작업이다.

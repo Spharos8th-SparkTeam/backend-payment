@@ -1,4 +1,5 @@
-# 격리 DB(payment_test) + ddl-auto validate.
+# 격리 DB(payment_test) + ddl-auto update.
+# Entity 컬럼 추가는 Hibernate가 반영한다. generated column, CHECK, 일부 UNIQUE/인덱스는 공식 SQL로 맞춘다.
 # 스키마는 docs/database/payment-current.sql 을 선택한 DB(payment 또는 payment_test)에 적용한다.
 # SQL 파일에는 CREATE DATABASE / USE 가 없으므로 접속 DB로 적용 대상이 결정된다.
 # DB 계정은 .env 의 DB_USERNAME / DB_PASSWORD 를 spring.config.import 로 읽는다.
@@ -13,7 +14,7 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
   jpa:
     hibernate:
-      ddl-auto: validate
+      ddl-auto: update
     open-in-view: false
     properties:
       hibernate:
@@ -25,6 +26,17 @@ spring:
       enabled: false
       import-check:
         enabled: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        "[enable.idempotence]": true
+        "[max.block.ms]": 3000
+        "[request.timeout.ms]": 10000
+        "[delivery.timeout.ms]": 20000
 
 eureka:
   client:
@@ -36,3 +48,11 @@ stripe:
   success-url: http://localhost:3000/payments/success
   cancel-url: http://localhost:3000/payments/cancel
   environment: test
+
+payment:
+  events:
+    topic: payment.events
+    lease-seconds: 45
+    ack-timeout-seconds: 22
+    outbox:
+      scheduler-enabled: false

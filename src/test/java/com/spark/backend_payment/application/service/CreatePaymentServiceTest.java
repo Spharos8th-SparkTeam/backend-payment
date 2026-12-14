@@ -1307,6 +1307,28 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
+	@DisplayName("REFUNDED 결제가 있으면 다른 멱등 키의 동일 거래 신규 결제를 거절한다")
+	void blocksNewPaymentWhenTradeAlreadyRefunded() {
+		Payment refunded = restoredPayment(
+				UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+				"refunded-idem-key",
+				PaymentStatus.REFUNDED,
+				"cs_test_1");
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of(refunded));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(ActivePaymentExistsException.class);
+		verify(stripeCheckoutPort, never()).createCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).insert(any(), any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		assertThat(refunded.getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+		assertThat(refunded.blocksNewAttempt()).isTrue();
+	}
+
+	@Test
 	@DisplayName("REFUNDED 상태의 동일 키 재요청은 ACTIVE_PAYMENT_EXISTS를 유지한다")
 	void rejectsRefundedSameKeyRetry() {
 		Payment refunded = restoredPayment(

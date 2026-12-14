@@ -140,6 +140,6 @@ ORDER BY created_at;
 
 ## 제외 범위
 
-구매 서비스 결과 전달, 환불 API, 환불 웹훅, Outbox, 배치 정합성.
+구매 서비스 결과 전달과 배치 정합성. 결제 성공·환불 완료 Outbox는 `docs/payment-events.md`를 참고한다.
 
 승인 전 결제 취소 API는 `docs/payment-cancel.md`를 참고한다.

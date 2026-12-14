@@ -164,5 +164,5 @@ Response `data`:
 
 - 구매 서비스 거래 취소 ↔ 결제 Session Expire 자동 연동
 - 환불
-- Outbox / 구매 서비스 결과 전달
+- 구매 서비스 결과 전달. 결제 성공 Outbox는 `docs/payment-events.md`를 참고한다.
 - 약관 회원 API 재검증
