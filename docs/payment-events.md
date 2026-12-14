@@ -128,7 +128,7 @@ Prod 배포는 GitHub Secret `PROD_KAFKA_BOOTSTRAP_SERVERS`를 컨테이너 환�
 
 Dev Kafka 주소와 `DEV_KAFKA_BOOTSTRAP_SERVERS`는 아직 준비되지 않았다. Dev 설정이 끝나기 전에는 Kafka 연결이 필요한 이 버전을 Dev에 배포하지 않는다.
 
-`backend-config`의 결제 Kafka 설정은 별도 저장소 작업이다. Config Server가 `spring.kafka.bootstrap-servers=${KAFKA_BOOTSTRAP_SERVERS}`를 내려주기 전까지는 결제 서비스의 `application.yml`이 같은 환경변수를 참조한다.
+결제 Kafka 설정은 `backend-config`의 `config-repo/backend-payment.yml`이 `spring.kafka.bootstrap-servers=${KAFKA_BOOTSTRAP_SERVERS}`로 제공한다. 결제 서비스의 `application.yml`도 같은 키와 환경변수를 유지한다. Config Server 값이 있으면 그 값이 우선하고, 키와 기본 동작은 서비스 설정과 같다.
 
 ## Kafka 장애 대응
 
@@ -179,7 +179,9 @@ SELECT VERSION();
 
 `SELECT ... FOR UPDATE SKIP LOCKED`를 사용하므로 MySQL 8.0.1 이상이 필요하다.
 
-현재 결제 DB에는 `outbox_event`와 `processed_event`가 없다. 기존 테이블이 있는 DB에 `payment-current.sql` 전체를 다시 실행하지 말고, 아래 두 테이블만 생성한다.
+현재 결제 DB에 `outbox_event`가 없다고 가정하지 않는다. 적용 전에 테이블 존재 여부와 컬럼을 확인한다. 기존 테이블이 있는 DB에 `payment-current.sql` 전체를 다시 실행하지 않는다. 테이블이 없으면 아래 CREATE를 사용한다.
+
+`processed_event`는 현재 결제 서비스의 이벤트 발행 경로에서 사용하지 않는다. 발행 기능 기동에 필수는 아니며, Consumer 측 멱등 저장이 필요할 때 생성한다.
 
 ```sql
 CREATE TABLE outbox_event (
@@ -242,17 +244,25 @@ CREATE TABLE processed_event (
 
 ### payment_test
 
-`payment_test`는 `ddl-auto: validate`를 유지한다. 기존 `outbox_event`가 이전 구조이면 애플리케이션 기동과 DB 테스트가 스키마 불일치로 실패한다.
+`payment_test`는 `ddl-auto: update`를 사용한다. Entity에 매핑된 누락 컬럼은 Hibernate가 추가할 수 있다.
 
-테스트 DB의 기존 Outbox 행은 보존 대상이 아니다. `payment_test`에 접속한 뒤 다음을 실행한다.
+다음은 `update`만으로 보장되지 않으므로 테스트 정확성을 위해 SQL로 유지한다.
 
-```sql
-DROP TABLE IF EXISTS outbox_event;
-```
+- `payment.active_trade_uuid` generated column과 `uk_payment_active_trade`
+- CHECK 제약조건
+- Entity에 선언되지 않은 조회 인덱스 `ix_outbox_claim`, `ix_outbox_partition_order`
 
-그다음 위 `CREATE TABLE outbox_event`를 실행한다. `processed_event`가 없으면 위 `CREATE TABLE processed_event`도 실행한다. `processed_event`가 이미 있으면 그대로 둔다.
+`processed_event`는 결제 이벤트 발행 테스트에 필요하지 않다.
 
-테이블을 비운 뒤 전체 스키마를 다시 만들 수 있는 테스트 DB라면, 기존 객체를 제거한 다음 `docs/database/payment-current.sql`을 `payment_test`에 적용해도 된다.
+구버전 `outbox_event`가 있고 보존할 데이터가 없으면, 조회 결과를 확인한 뒤에만 테이블을 다시 만든다. 데이터가 있으면 DROP하지 않는다.
+
+### 환불 사후 실패와 후속 정책
+
+환불 성공 시 `PAYMENT_REFUNDED`를 기록한다. 이후 Stripe가 사후 실패를 확정하면 Payment는 `SUCCEEDED`로 복구되지만, 보정 이벤트는 아직 없다.
+
+- 구매 서비스가 이미 환불 완료로 반영했다면 결제 상태와 어긋날 수 있다.
+- 사후 실패 후 재환불이 성공하면 `dedupe_key`는 새 `refundUuid` 기준이라 새 이벤트를 만들 수 있다. 이전 `PAYMENT_REFUNDED`를 되돌리는 이벤트는 없다.
+- 이 계약은 구매·배송 서비스와 협의한 뒤 별도 작업으로 정한다.
 
 ## 로컬 확인 순서
 

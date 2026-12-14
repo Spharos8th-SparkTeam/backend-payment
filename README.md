@@ -8,7 +8,7 @@ ReSpark 중고거래 플랫폼의 MSA 결제 서비스다.
 
 - Spring Cloud Config Client 연동
 - Eureka 서비스 등록
-- MySQL(JPA) 영속성 (`ddl-auto: validate`)
+- MySQL(JPA) 영속성 (Local/Test `ddl-auto: update`, Dev/Prod `ddl-auto: validate`)
 - 결제·환불 도메인 및 상태 전이
 - 결제·환불 Outbound Port / MySQL Adapter (상태 CAS, 멱등 키 충돌 변환)
 - 결제 요청 API (`POST /api/v1/payments`, Checkout Session → `checkoutUrl`)
@@ -200,7 +200,8 @@ mysql -h <dev-host> -u <user> -p payment < docs/database/payment-alter-checkout-
 
 | 환경 | Config | 스키마 적용 |
 |---|---|---|
-| Local | `ddl-auto: update` 가능 | 그래도 공식 SQL 또는 alter를 수동 적용하는 것을 권장 |
+| Local | `ddl-auto: update` | 그래도 공식 SQL 또는 alter를 수동 적용하는 것을 권장 |
+| Test | `ddl-auto: update` | `payment_test` 사용. generated column, CHECK, Hibernate가 만들지 않는 UNIQUE/인덱스는 공식 SQL로 유지 |
 | Dev / Prod | `ddl-auto: validate` | **애플리케이션 배포 전에** 스키마를 맞춰야 한다 |
 
 Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout Session 관련 코드가 포함된 빌드를 배포하기 **전에** 기존 DB에 `payment-alter-checkout-session.sql`을 적용한다. 신규 DB는 배포 전에 `payment-current.sql`을 적용한다.
@@ -318,7 +319,7 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 
 ## 영속성 테스트
 
-1. `payment_test`에 공식 SQL을 적용한다.
+1. `payment_test`에 공식 SQL을 적용한다. 테스트는 `ddl-auto: update`를 사용하지만 generated column과 CHECK 제약은 SQL로 맞춘다.
 2. `.env`에 `DB_USERNAME` / `DB_PASSWORD`를 설정한다. 필요 시 `PAYMENT_TEST_DB_URL`을 지정한다.
 3. 테스트 실행:
 
@@ -390,7 +391,7 @@ Dev / Prod는 스키마가 코드와 다르면 기동이 실패한다. Checkout 
 
 ## 결제 이벤트 Outbox 테스트
 
-기본 `test`는 Kafka 통합 테스트를 제외한다. DB 테스트 전에 `payment_test`의 `outbox_event` 구조를 `docs/payment-events.md`에 맞춘다. 테스트 프로필에서는 Scheduler가 자동 실행되지 않는다.
+기본 `test`는 Kafka 통합 테스트를 제외한다. 테스트 프로필은 `ddl-auto: update`다. `outbox_event`의 CHECK 제약과 조회 인덱스는 Hibernate가 보장하지 않으므로, 필요하면 `docs/payment-events.md`의 스키마를 기준으로 맞춘다. 테스트 프로필에서는 Scheduler가 자동 실행되지 않는다.
 
 ```bash
 ./gradlew test --tests com.spark.backend_payment.application.service.PaymentEventOutboxRecorderTest
