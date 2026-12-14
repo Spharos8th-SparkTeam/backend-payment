@@ -1506,6 +1506,42 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
+	@DisplayName("배송지 누락으로 Bound가 거절되면 Session을 정리하고 배송지 오류를 반환한다")
+	void expiresSessionWhenBuyerAddressIsRequired() {
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(invocation.getArgument(0));
+					payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+		doThrow(new BusinessException(ErrorCode.TRADE_BUYER_ADDRESS_REQUIRED))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+		when(stripeCheckoutPort.expireCheckoutSession("cs_test_1"))
+				.thenReturn(Optional.of(new CheckoutSessionResult("cs_test_1", null, "expired", null)));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.TRADE_BUYER_ADDRESS_REQUIRED);
+
+		verify(stripeCheckoutPort).expireCheckoutSession("cs_test_1");
+		verify(paymentRepositoryPort).update(any(), any());
+	}
+
+	@Test
 	@DisplayName("Payment Bound 타임아웃은 같은 paymentUuid로 재시도한다")
 	void retriesSamePaymentUuidAfterBoundTimeout() {
 		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
