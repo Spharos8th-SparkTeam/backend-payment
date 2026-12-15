@@ -90,13 +90,46 @@ class PublishOutboxEventsServiceTest {
 	@Test
 	@DisplayName("한 번의 스케줄에서 최대 50건만 처리한다")
 	void stopsAfterFiftyEvents() {
-		when(outboxEventRepositoryPort.claimNext(any(), any(), any())).thenReturn(Optional.of(claimed(true)));
+		when(outboxEventRepositoryPort.claimNext(any(), any(), any()))
+				.thenAnswer(invocation -> Optional.of(claimed(UUID.randomUUID(), true)));
 		when(paymentEventPublisherPort.publish(any(), any())).thenReturn(PaymentEventPublishResult.success());
 
 		assertThat(service.publishAvailableEvents()).isEqualTo(50);
 
 		verify(outboxEventRepositoryPort, times(50)).claimNext(any(), any(), any());
 		verify(paymentEventPublisherPort, times(50)).publish(any(), any());
+	}
+
+	@Test
+	@DisplayName("같은 실행에서 동일 eventId가 다시 선점되면 Kafka에 다시 발행하지 않는다")
+	void doesNotRepublishSameEventIdInSameRun() {
+		ClaimedOutboxEvent claimed = claimed(true);
+		when(outboxEventRepositoryPort.claimNext(any(), any(), any()))
+				.thenReturn(Optional.of(claimed), Optional.of(claimed), Optional.empty());
+		when(paymentEventPublisherPort.publish("trade-key", "{\"eventId\":\"1\"}"))
+				.thenReturn(PaymentEventPublishResult.success());
+		when(outboxEventRepositoryPort.markPublished(eq(EVENT_ID), eq(CLAIM_TOKEN), any())).thenReturn(true);
+
+		assertThat(service.publishAvailableEvents()).isEqualTo(1);
+
+		verify(paymentEventPublisherPort, times(1)).publish("trade-key", "{\"eventId\":\"1\"}");
+		verify(outboxEventRepositoryPort, times(1)).markPublished(eq(EVENT_ID), eq(CLAIM_TOKEN), any());
+	}
+
+	@Test
+	@DisplayName("발행 완료 반영이 실패해도 같은 실행에서 같은 이벤트를 다시 발행하지 않는다")
+	void doesNotRepublishWhenPublishedUpdateMatchesNoRow() {
+		ClaimedOutboxEvent claimed = claimed(true);
+		when(outboxEventRepositoryPort.claimNext(any(), any(), any()))
+				.thenReturn(Optional.of(claimed), Optional.of(claimed));
+		when(paymentEventPublisherPort.publish("trade-key", "{\"eventId\":\"1\"}"))
+				.thenReturn(PaymentEventPublishResult.success());
+		when(outboxEventRepositoryPort.markPublished(eq(EVENT_ID), eq(CLAIM_TOKEN), any())).thenReturn(false);
+
+		assertThat(service.publishAvailableEvents()).isEqualTo(1);
+
+		verify(paymentEventPublisherPort, times(1)).publish("trade-key", "{\"eventId\":\"1\"}");
+		verify(outboxEventRepositoryPort, times(1)).markPublished(eq(EVENT_ID), eq(CLAIM_TOKEN), any());
 	}
 
 	@Test
@@ -110,7 +143,11 @@ class PublishOutboxEventsServiceTest {
 	}
 
 	private static ClaimedOutboxEvent claimed(boolean publishRequired) {
+		return claimed(EVENT_ID, publishRequired);
+	}
+
+	private static ClaimedOutboxEvent claimed(UUID eventId, boolean publishRequired) {
 		return new ClaimedOutboxEvent(
-				EVENT_ID, CLAIM_TOKEN, "trade-key", "{\"eventId\":\"1\"}", 0, publishRequired);
+				eventId, CLAIM_TOKEN, "trade-key", "{\"eventId\":\"1\"}", 0, publishRequired);
 	}
 }

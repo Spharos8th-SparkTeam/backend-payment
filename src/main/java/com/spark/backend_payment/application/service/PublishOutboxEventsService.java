@@ -8,7 +8,9 @@ import com.spark.backend_payment.application.port.out.outbox.OutboxEventReposito
 import com.spark.backend_payment.config.PaymentEventProperties;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 
@@ -35,6 +37,7 @@ public class PublishOutboxEventsService implements PublishOutboxEventsUseCase {
 	@Override
 	public int publishAvailableEvents() {
 		int processed = 0;
+		Set<UUID> processedEventIds = new HashSet<>();
 		while (processed < MAX_EVENTS_PER_RUN) {
 			Optional<ClaimedOutboxEvent> claimed = outboxEventRepositoryPort.claimNext(
 					claimedBy,
@@ -43,8 +46,11 @@ public class PublishOutboxEventsService implements PublishOutboxEventsUseCase {
 			if (claimed.isEmpty()) {
 				break;
 			}
-			processed++;
 			ClaimedOutboxEvent event = claimed.get();
+			if (!processedEventIds.add(event.eventId())) {
+				break;
+			}
+			processed++;
 			if (!event.publishRequired()) {
 				continue;
 			}

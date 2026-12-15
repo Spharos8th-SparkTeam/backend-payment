@@ -9,6 +9,7 @@ import com.spark.backend_payment.application.port.out.PaymentRepositoryPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CheckoutSessionResult;
 import com.spark.backend_payment.application.port.out.StripeCheckoutPort.CreateCheckoutSessionCommand;
+import com.spark.backend_payment.application.port.out.TradePaymentBoundPort;
 import com.spark.backend_payment.application.port.out.TradeQueryPort;
 import com.spark.backend_payment.application.port.out.TradeQueryPort.TradeSnapshot;
 import com.spark.backend_payment.common.error.BusinessException;
@@ -28,6 +29,7 @@ import com.spark.backend_payment.domain.model.PaymentStatusChange;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -37,9 +39,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class CreatePaymentService implements CreatePaymentUseCase {
 
 	private static final String PAYABLE_PHASE = "AWAITING_PAYMENT";
-	private static final String PAYABLE_PAYMENT_STATUS = "PENDING";
+	private static final Set<String> REPAYABLE_PAYMENT_STATUSES = Set.of("PENDING", "FAILED", "CANCELED");
 	private static final BigDecimal STRIPE_MIN_USD = new BigDecimal("0.50");
 	private static final String EXPIRED_SESSION_CANCEL_REASON = "Stripe Checkout Session expired";
+	private static final String BOUND_FAILURE_CANCEL_REASON = "Payment bound failed";
+	static final int BIND_RETRY_MAX_ATTEMPTS = 3;
+	static final long BIND_RETRY_INTERVAL_MS = 100L;
 
 	/**
 	 * Stripe 멱등 키 처리 중 충돌 후 선행 Session 연결을 기다리는 정책.
@@ -57,6 +62,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 
 	private final PaymentRepositoryPort paymentRepositoryPort;
 	private final TradeQueryPort tradeQueryPort;
+	private final TradePaymentBoundPort tradePaymentBoundPort;
 	private final StripeCheckoutPort stripeCheckoutPort;
 	private final StripeProperties stripeProperties;
 	private final TransactionTemplate transactionTemplate;
@@ -66,12 +72,14 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	public CreatePaymentService(
 			PaymentRepositoryPort paymentRepositoryPort,
 			TradeQueryPort tradeQueryPort,
+			TradePaymentBoundPort tradePaymentBoundPort,
 			StripeCheckoutPort stripeCheckoutPort,
 			StripeProperties stripeProperties,
 			TransactionTemplate transactionTemplate) {
 		this(
 				paymentRepositoryPort,
 				tradeQueryPort,
+				tradePaymentBoundPort,
 				stripeCheckoutPort,
 				stripeProperties,
 				transactionTemplate,
@@ -81,12 +89,14 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 	CreatePaymentService(
 			PaymentRepositoryPort paymentRepositoryPort,
 			TradeQueryPort tradeQueryPort,
+			TradePaymentBoundPort tradePaymentBoundPort,
 			StripeCheckoutPort stripeCheckoutPort,
 			StripeProperties stripeProperties,
 			TransactionTemplate transactionTemplate,
 			Sleeper sleeper) {
 		this.paymentRepositoryPort = paymentRepositoryPort;
 		this.tradeQueryPort = tradeQueryPort;
+		this.tradePaymentBoundPort = tradePaymentBoundPort;
 		this.stripeCheckoutPort = stripeCheckoutPort;
 		this.stripeProperties = stripeProperties;
 		this.transactionTemplate = transactionTemplate;
@@ -129,7 +139,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				.findByPaymentUuid(existing.getPaymentUuid())
 				.orElse(existing);
 		throwIfEndedForRetry(refreshed, command);
-		return toResult(refreshed, session.checkoutUrl(), true);
+		return bindAndReturn(refreshed, session.checkoutUrl(), true, command);
 	}
 
 	private CreatePaymentResult createNewPayment(CreatePaymentCommand command) {
@@ -187,7 +197,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		Payment attached = paymentRepositoryPort
 				.findByPaymentUuid(payment.getPaymentUuid())
 				.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
-		return toResult(attached, session.checkoutUrl(), false);
+		return bindAndReturn(attached, session.checkoutUrl(), false, command);
 	}
 
 	private CreatePaymentResult reclaimAfterIdempotencyConflict(
@@ -476,6 +486,161 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 		assertPayableTrade(trade, command.buyerUuid());
 	}
 
+	private CreatePaymentResult bindAndReturn(
+			Payment payment, String checkoutUrl, boolean reused, CreatePaymentCommand command) {
+		bindPaymentOrCleanup(payment, command);
+		Payment latest = paymentRepositoryPort
+				.findByPaymentUuid(payment.getPaymentUuid())
+				.orElse(payment);
+		if (latest.getStatus() == PaymentStatus.CANCELED
+				|| latest.getStatus() == PaymentStatus.FAILED) {
+			throw new BusinessException(ErrorCode.PAYMENT_RETRY_WITH_NEW_KEY);
+		}
+		if (latest.getStatus() == PaymentStatus.SUCCEEDED
+				|| latest.getStatus() == PaymentStatus.REFUNDED) {
+			throw new BusinessException(ErrorCode.ACTIVE_PAYMENT_EXISTS);
+		}
+		if (checkoutUrl == null || checkoutUrl.isBlank()) {
+			throw new BusinessException(ErrorCode.CHECKOUT_SESSION_UNAVAILABLE);
+		}
+		return toResult(latest, checkoutUrl, reused);
+	}
+
+	private void bindPaymentOrCleanup(Payment payment, CreatePaymentCommand command) {
+		TradeSnapshot trade;
+		UUID previousPaymentUuid;
+		try {
+			trade = loadPayableTrade(command);
+			assertPayableTrade(trade, command.buyerUuid());
+			previousPaymentUuid = previousPaymentUuid(trade.paymentUuid(), payment.getPaymentUuid());
+			assertPreviousPaymentRebindable(previousPaymentUuid);
+		} catch (BusinessException exception) {
+			// 거래 재조회 장애는 바인딩 거절이 아니므로 Session을 유지하고 동일 키 재시도를 허용한다.
+			if (exception.getErrorCode() != ErrorCode.PURCHASE_SERVICE_UNAVAILABLE) {
+				cleanupUnboundCheckout(payment);
+			}
+			throw exception;
+		}
+
+		BusinessException lastUnavailable = null;
+		for (int attempt = 0; attempt < BIND_RETRY_MAX_ATTEMPTS; attempt++) {
+			try {
+				tradePaymentBoundPort.bindPayment(
+						command.tradeUuid(),
+						command.buyerUuid(),
+						command.internalToken(),
+						payment.getPaymentUuid(),
+						previousPaymentUuid);
+				return;
+			} catch (BusinessException exception) {
+				if (exception.getErrorCode() != ErrorCode.PURCHASE_SERVICE_UNAVAILABLE) {
+					cleanupUnboundCheckout(payment);
+					throw exception;
+				}
+				lastUnavailable = exception;
+				if (attempt + 1 < BIND_RETRY_MAX_ATTEMPTS) {
+					sleepQuietly(BIND_RETRY_INTERVAL_MS);
+				}
+			}
+		}
+
+		if (confirmedBoundToCurrentPayment(command, payment.getPaymentUuid())) {
+			return;
+		}
+		// 재시도 이후에도 연결이 확인되지 않으면 거절로 보지 않고 Session을 유지한다.
+		throw lastUnavailable == null
+				? new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE)
+				: lastUnavailable;
+	}
+
+	private boolean confirmedBoundToCurrentPayment(CreatePaymentCommand command, UUID paymentUuid) {
+		try {
+			TradeSnapshot latest = loadPayableTrade(command);
+			return paymentUuid.equals(latest.paymentUuid());
+		} catch (BusinessException exception) {
+			throw new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE);
+		}
+	}
+
+	private void assertPreviousPaymentRebindable(UUID previousPaymentUuid) {
+		if (previousPaymentUuid == null) {
+			return;
+		}
+		paymentRepositoryPort.findByPaymentUuid(previousPaymentUuid).ifPresent(previous -> {
+			if (previous.getStatus() != PaymentStatus.FAILED
+					&& previous.getStatus() != PaymentStatus.CANCELED) {
+				throw new BusinessException(ErrorCode.TRADE_NOT_PAYABLE);
+			}
+		});
+	}
+
+	private static UUID previousPaymentUuid(UUID boundPaymentUuid, UUID currentPaymentUuid) {
+		if (boundPaymentUuid == null || boundPaymentUuid.equals(currentPaymentUuid)) {
+			return null;
+		}
+		return boundPaymentUuid;
+	}
+
+	private void cleanupUnboundCheckout(Payment payment) {
+		Payment current = paymentRepositoryPort
+				.findByPaymentUuid(payment.getPaymentUuid())
+				.orElse(payment);
+		String sessionId = current.getProviderSessionId();
+		if (sessionId == null || sessionId.isBlank()) {
+			return;
+		}
+		try {
+			Optional<CheckoutSessionResult> expired = stripeCheckoutPort.expireCheckoutSession(sessionId);
+			boolean expiredConfirmed = expired.isPresent() && expired.get().isExpired();
+			if (!expiredConfirmed) {
+				Optional<CheckoutSessionResult> retrieved =
+						stripeCheckoutPort.retrieveCheckoutSession(sessionId);
+				if (retrieved.isPresent() && retrieved.get().isComplete()) {
+					return;
+				}
+				expiredConfirmed = retrieved.isPresent() && retrieved.get().isExpired();
+			}
+			if (expiredConfirmed) {
+				cancelBoundFailurePayment(current.getPaymentUuid(), sessionId);
+			}
+		} catch (BusinessException cleanupFailed) {
+			// Checkout URL은 반환하지 않고, 만료가 확정되지 않은 상태는 재시도로 복구한다.
+		}
+	}
+
+	private void cancelBoundFailurePayment(UUID paymentUuid, String expectedSessionId) {
+		try {
+			transactionTemplate.executeWithoutResult(status -> {
+				Payment current = paymentRepositoryPort
+						.findByPaymentUuidForUpdate(paymentUuid)
+						.orElseThrow(() -> new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR));
+				if (current.getStatus() == PaymentStatus.CANCELED) {
+					return;
+				}
+				if (current.getProviderSessionId() == null
+						|| !expectedSessionId.equals(current.getProviderSessionId())) {
+					return;
+				}
+				if (current.getStatus() != PaymentStatus.READY
+						&& current.getStatus() != PaymentStatus.PROCESSING) {
+					return;
+				}
+				PaymentStatusChange change = current
+						.cancel(BOUND_FAILURE_CANCEL_REASON, PaymentChangeSource.SYSTEM, Instant.now())
+						.orElse(null);
+				if (change != null) {
+					paymentRepositoryPort.update(current, change);
+				}
+			});
+		} catch (ConcurrentPaymentUpdateException concurrent) {
+			Payment latest = paymentRepositoryPort.findByPaymentUuid(paymentUuid).orElse(null);
+			if (latest != null && latest.getStatus() == PaymentStatus.CANCELED) {
+				return;
+			}
+			throw concurrent;
+		}
+	}
+
 	private TradeSnapshot loadPayableTrade(CreatePaymentCommand command) {
 		return tradeQueryPort
 				.findPayableTrade(command.tradeUuid(), command.buyerUuid(), command.internalToken())
@@ -518,7 +683,8 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			throw new BusinessException(ErrorCode.FORBIDDEN);
 		}
 		if (!PAYABLE_PHASE.equals(trade.phase())
-				|| !PAYABLE_PAYMENT_STATUS.equals(trade.paymentStatus())
+				|| trade.paymentStatus() == null
+				|| !REPAYABLE_PAYMENT_STATUSES.contains(trade.paymentStatus())
 				|| trade.paidAt() != null) {
 			throw new BusinessException(ErrorCode.TRADE_NOT_PAYABLE);
 		}

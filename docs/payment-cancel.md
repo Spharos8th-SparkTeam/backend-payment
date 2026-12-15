@@ -18,7 +18,8 @@ Issue: [#19](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/19)
 | PROCESSING | Expire 가능 시 `CANCELED` |
 | READY + Session 미연결 | 아래 **Session 미연결 READY** 정책 |
 | CANCELED | 멱등 성공 |
-| SUCCEEDED / FAILED / REFUNDED | 거절 (`INVALID_PAYMENT_STATE`) |
+| SUCCEEDED / REFUNDED | 거절 (`INVALID_PAYMENT_STATE`, `4900`). 구매 서비스는 이 코드를 결제 완료로 본다. |
+| FAILED | 거절 (`PAYMENT_NOT_COMPLETED`, `4906`). 결제 완료(`4900`)와 구분한다. |
 
 ## Session 미연결 READY
 
