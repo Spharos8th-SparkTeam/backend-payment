@@ -37,18 +37,22 @@ public class PublishOutboxEventsService implements PublishOutboxEventsUseCase {
 	@Override
 	public int publishAvailableEvents() {
 		int processed = 0;
+		int claimAttempts = 0;
 		Set<UUID> processedEventIds = new HashSet<>();
-		while (processed < MAX_EVENTS_PER_RUN) {
+		while (processed < MAX_EVENTS_PER_RUN && claimAttempts < MAX_EVENTS_PER_RUN) {
+			claimAttempts++;
 			Optional<ClaimedOutboxEvent> claimed = outboxEventRepositoryPort.claimNext(
 					claimedBy,
 					Instant.now(),
-					Duration.ofSeconds(paymentEventProperties.getLeaseSeconds()));
+					Duration.ofSeconds(paymentEventProperties.getLeaseSeconds()),
+					processedEventIds);
 			if (claimed.isEmpty()) {
 				break;
 			}
 			ClaimedOutboxEvent event = claimed.get();
 			if (!processedEventIds.add(event.eventId())) {
-				break;
+				// 선점 쿼리가 이미 처리한 이벤트를 제외하므로 정상 경로에서는 도달하지 않는다.
+				continue;
 			}
 			processed++;
 			if (!event.publishRequired()) {

@@ -14,6 +14,8 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -39,10 +41,13 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 			      AND earlier.id < e.id
 			      AND earlier.status <> 'PUBLISHED'
 			)
+			AND e.event_id NOT IN (:excludedEventIds)
 			ORDER BY e.id
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 			""";
+
+	private static final String EMPTY_EXCLUDE_EVENT_ID = "00000000-0000-0000-0000-000000000000";
 
 	private final OutboxEventJpaRepository outboxEventJpaRepository;
 	private final OutboxEventEntityMapper outboxEventEntityMapper;
@@ -64,10 +69,17 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 
 	@Override
 	public Optional<ClaimedOutboxEvent> claimNext(String claimedBy, Instant now, Duration lease) {
+		return claimNext(claimedBy, now, lease, List.of());
+	}
+
+	@Override
+	public Optional<ClaimedOutboxEvent> claimNext(
+			String claimedBy, Instant now, Duration lease, Collection<UUID> excludedEventIds) {
 		@SuppressWarnings("unchecked")
 		List<Number> ids = entityManager
 				.createNativeQuery(CLAIM_SQL)
 				.setParameter("now", utcDateTime(now))
+				.setParameter("excludedEventIds", excludedEventIdValues(excludedEventIds))
 				.getResultList();
 		if (ids.isEmpty()) {
 			return Optional.empty();
@@ -232,6 +244,20 @@ public class OutboxEventPersistenceAdapter implements OutboxEventRepositoryPort 
 	// Instant는 UTC DATETIME으로 저장된다. 문자열로 비교해 JDBC 시간대 변환을 피한다.
 	private static String utcDateTime(Instant instant) {
 		return LocalDateTime.ofInstant(instant, ZoneOffset.UTC).format(UTC_DATE_TIME);
+	}
+
+	private static List<String> excludedEventIdValues(Collection<UUID> excludedEventIds) {
+		List<String> values = new ArrayList<>();
+		values.add(EMPTY_EXCLUDE_EVENT_ID);
+		if (excludedEventIds == null) {
+			return values;
+		}
+		for (UUID eventId : excludedEventIds) {
+			if (eventId != null) {
+				values.add(eventId.toString());
+			}
+		}
+		return values;
 	}
 
 	private static String truncate(String value) {
