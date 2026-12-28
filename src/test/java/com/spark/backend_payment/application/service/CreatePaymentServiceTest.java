@@ -1881,6 +1881,230 @@ class CreatePaymentServiceTest {
 	}
 
 	@Test
+	@DisplayName("동일 멱등 키 재요청 중 구매 서비스 인증 실패는 기존 Session을 만료하지 않는다")
+	void keepsSessionWhenIdempotentRetryTradeReloadUnauthorized() {
+		assertKeepsExistingSessionWhenBoundReloadFails(ErrorCode.UNAUTHORIZED);
+	}
+
+	@Test
+	@DisplayName("동일 멱등 키 재요청 중 구매 서비스 권한 오류는 기존 Session을 만료하지 않는다")
+	void keepsSessionWhenIdempotentRetryTradeReloadForbidden() {
+		assertKeepsExistingSessionWhenBoundReloadFails(ErrorCode.FORBIDDEN);
+	}
+
+	@Test
+	@DisplayName("Payment Bound 인증 실패는 Session을 만료하지 않고 checkoutUrl을 반환하지 않는다")
+	void keepsSessionWhenPaymentBoundUnauthorized() {
+		stubNewPaymentReadyForBound();
+		doThrow(new BusinessException(ErrorCode.UNAUTHORIZED))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.UNAUTHORIZED);
+
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, times(1)).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Payment Bound 권한 오류는 Session을 만료하지 않고 checkoutUrl을 반환하지 않는다")
+	void keepsSessionWhenPaymentBoundForbidden() {
+		stubNewPaymentReadyForBound();
+		doThrow(new BusinessException(ErrorCode.FORBIDDEN))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.FORBIDDEN);
+
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, times(1)).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Bound 재시도 소진 후 같은 paymentUuid여도 결제 불가 거래면 checkoutUrl을 반환하지 않는다")
+	void rejectsCheckoutUrlWhenTimedOutBoundTradeIsNoLongerPayable() {
+		AtomicReference<UUID> created = new AtomicReference<>();
+		AtomicInteger queries = new AtomicInteger();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN)).thenAnswer(invocation -> {
+			int query = queries.incrementAndGet();
+			UUID bound = created.get();
+			if (query < 3) {
+				return Optional.of(payableTrade(bound));
+			}
+			return Optional.of(new TradeSnapshot(
+					TRADE,
+					BUYER,
+					PRODUCT,
+					"Nike Dunk Low",
+					new BigDecimal("120.00"),
+					new BigDecimal("5.00"),
+					"CANCELED",
+					"CANCELED",
+					null,
+					bound));
+		});
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenAnswer(invocation -> {
+			CreateCheckoutSessionCommand createdCommand = invocation.getArgument(0);
+			created.set(createdCommand.paymentUuid());
+			return new CheckoutSessionResult(
+					"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null);
+		});
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(invocation.getArgument(0));
+					payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+		doThrow(new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+		when(stripeCheckoutPort.expireCheckoutSession("cs_test_1"))
+				.thenReturn(Optional.of(new CheckoutSessionResult("cs_test_1", null, "expired", null)));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.TRADE_NOT_PAYABLE);
+
+		verify(tradePaymentBoundPort, times(CreatePaymentService.BIND_RETRY_MAX_ATTEMPTS))
+				.bindPayment(any(), any(), any(), any(), any());
+		verify(stripeCheckoutPort).expireCheckoutSession("cs_test_1");
+	}
+
+	@Test
+	@DisplayName("Bound 재시도 소진 후 paidAt이 있으면 checkoutUrl을 반환하지 않는다")
+	void rejectsCheckoutUrlWhenTimedOutBoundTradeAlreadyPaid() {
+		AtomicReference<UUID> created = new AtomicReference<>();
+		AtomicInteger queries = new AtomicInteger();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN)).thenAnswer(invocation -> {
+			int query = queries.incrementAndGet();
+			UUID bound = created.get();
+			if (query < 3) {
+				return Optional.of(payableTrade(bound));
+			}
+			return Optional.of(new TradeSnapshot(
+					TRADE,
+					BUYER,
+					PRODUCT,
+					"Nike Dunk Low",
+					new BigDecimal("120.00"),
+					new BigDecimal("5.00"),
+					"AWAITING_PAYMENT",
+					"PENDING",
+					LocalDateTime.parse("2026-03-01T00:00:00"),
+					bound));
+		});
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenAnswer(invocation -> {
+			CreateCheckoutSessionCommand createdCommand = invocation.getArgument(0);
+			created.set(createdCommand.paymentUuid());
+			return new CheckoutSessionResult(
+					"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null);
+		});
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(invocation.getArgument(0));
+					payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+		doThrow(new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+		when(stripeCheckoutPort.expireCheckoutSession("cs_test_1"))
+				.thenReturn(Optional.of(new CheckoutSessionResult("cs_test_1", null, "expired", null)));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.TRADE_NOT_PAYABLE);
+
+		verify(stripeCheckoutPort).expireCheckoutSession("cs_test_1");
+	}
+
+	@Test
+	@DisplayName("Bound 재시도 소진 후 확인 조회 인증 실패는 Session을 유지한다")
+	void keepsSessionWhenBoundConfirmationUnauthorized() {
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()))
+				.thenReturn(Optional.of(payableTrade()))
+				.thenThrow(new BusinessException(ErrorCode.UNAUTHORIZED));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> Optional.of(readyPayment(invocation.getArgument(0))));
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+		doThrow(new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.UNAUTHORIZED);
+
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, times(1)).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("Bound 재시도 소진 후 paymentStatus가 결제 불가면 checkoutUrl을 반환하지 않는다")
+	void rejectsCheckoutUrlWhenTimedOutBoundPaymentStatusIsNotPayable() {
+		assertRejectsTimedOutBoundRecovery(new TradeSnapshot(
+				TRADE,
+				BUYER,
+				PRODUCT,
+				"Nike Dunk Low",
+				new BigDecimal("120.00"),
+				new BigDecimal("5.00"),
+				"AWAITING_PAYMENT",
+				"SUCCEEDED",
+				null,
+				null), ErrorCode.TRADE_NOT_PAYABLE, true);
+	}
+
+	@Test
+	@DisplayName("Bound 재시도 소진 후 buyerUuid가 다르면 checkoutUrl을 반환하지 않고 Session을 유지한다")
+	void keepsSessionWhenTimedOutBoundBuyerDoesNotMatch() {
+		assertRejectsTimedOutBoundRecovery(new TradeSnapshot(
+				TRADE,
+				UUID.fromString("99999999-9999-9999-9999-999999999999"),
+				PRODUCT,
+				"Nike Dunk Low",
+				new BigDecimal("120.00"),
+				new BigDecimal("5.00"),
+				"AWAITING_PAYMENT",
+				"PENDING",
+				null,
+				null), ErrorCode.FORBIDDEN, false);
+	}
+
+	@Test
 	@DisplayName("REFUNDED 거래는 재결제를 허용하지 않는다")
 	void rejectsRepaymentAfterRefundedTrade() {
 		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
@@ -1971,7 +2195,113 @@ class CreatePaymentServiceTest {
 				true);
 	}
 
+	private void assertKeepsExistingSessionWhenBoundReloadFails(ErrorCode errorCode) {
+		Payment existing = processingPaymentWithSession();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.of(existing));
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()))
+				.thenThrow(new BusinessException(errorCode));
+		when(stripeCheckoutPort.retrieveCheckoutSession("cs_test_1"))
+				.thenReturn(Optional.of(new CheckoutSessionResult(
+						"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null)));
+		when(paymentRepositoryPort.findByPaymentUuid(existing.getPaymentUuid()))
+				.thenReturn(Optional.of(existing));
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(errorCode);
+
+		assertThat(existing.getStatus()).isEqualTo(PaymentStatus.PROCESSING);
+		assertThat(existing.getProviderSessionId()).isEqualTo("cs_test_1");
+		verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+		verify(tradePaymentBoundPort, never()).bindPayment(any(), any(), any(), any(), any());
+	}
+
+	private void assertRejectsTimedOutBoundRecovery(
+			TradeSnapshot recoveredTrade, ErrorCode errorCode, boolean expectCleanup) {
+		AtomicReference<UUID> created = new AtomicReference<>();
+		AtomicInteger queries = new AtomicInteger();
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN)).thenAnswer(invocation -> {
+			int query = queries.incrementAndGet();
+			UUID bound = created.get();
+			if (query < 3) {
+				return Optional.of(payableTrade(bound));
+			}
+			return Optional.of(new TradeSnapshot(
+					recoveredTrade.tradeUuid(),
+					recoveredTrade.buyerUuid(),
+					recoveredTrade.productUuid(),
+					recoveredTrade.productTitle(),
+					recoveredTrade.productPriceAmount(),
+					recoveredTrade.deliveryFeeAmount(),
+					recoveredTrade.phase(),
+					recoveredTrade.paymentStatus(),
+					recoveredTrade.paidAt(),
+					bound));
+		});
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any())).thenAnswer(invocation -> {
+			CreateCheckoutSessionCommand createdCommand = invocation.getArgument(0);
+			created.set(createdCommand.paymentUuid());
+			return new CheckoutSessionResult(
+					"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null);
+		});
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> {
+					Payment payment = readyPayment(invocation.getArgument(0));
+					payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+					return Optional.of(payment);
+				});
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+		doThrow(new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE))
+				.when(tradePaymentBoundPort)
+				.bindPayment(any(), any(), any(), any(), any());
+		if (expectCleanup) {
+			when(stripeCheckoutPort.expireCheckoutSession("cs_test_1"))
+					.thenReturn(Optional.of(new CheckoutSessionResult("cs_test_1", null, "expired", null)));
+		}
+
+		assertThatThrownBy(() -> service.createPayment(command()))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(errorCode);
+
+		if (expectCleanup) {
+			verify(stripeCheckoutPort).expireCheckoutSession("cs_test_1");
+		} else {
+			verify(stripeCheckoutPort, never()).expireCheckoutSession(any());
+		}
+	}
+
+	private void stubNewPaymentReadyForBound() {
+		when(paymentRepositoryPort.findByIdempotencyKey(IDEMPOTENCY)).thenReturn(Optional.empty());
+		when(tradeQueryPort.findPayableTrade(TRADE, BUYER, INTERNAL_TOKEN))
+				.thenReturn(Optional.of(payableTrade()));
+		when(paymentRepositoryPort.findByTradeUuid(TRADE)).thenReturn(List.of());
+		when(stripeCheckoutPort.createCheckoutSession(any()))
+				.thenReturn(new CheckoutSessionResult(
+						"cs_test_1", "https://checkout.stripe.com/c/pay/cs_test_1", "open", null));
+		when(paymentRepositoryPort.findByPaymentUuidForUpdate(any()))
+				.thenAnswer(invocation -> Optional.of(readyPayment(invocation.getArgument(0))));
+		when(paymentRepositoryPort.findByPaymentUuid(any())).thenAnswer(invocation -> {
+			Payment payment = readyPayment(invocation.getArgument(0));
+			payment.attachCheckoutSession("cs_test_1", PaymentChangeSource.SYSTEM);
+			return Optional.of(payment);
+		});
+	}
+
 	private static TradeSnapshot payableTrade() {
+		return payableTrade(null);
+	}
+
+	private static TradeSnapshot payableTrade(UUID paymentUuid) {
 		return new TradeSnapshot(
 				TRADE,
 				BUYER,
@@ -1982,7 +2312,7 @@ class CreatePaymentServiceTest {
 				"AWAITING_PAYMENT",
 				"PENDING",
 				null,
-				null);
+				paymentUuid);
 	}
 
 	private static TradeSnapshot canceledTrade() {

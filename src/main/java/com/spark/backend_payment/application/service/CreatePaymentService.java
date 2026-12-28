@@ -515,10 +515,8 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			previousPaymentUuid = previousPaymentUuid(trade.paymentUuid(), payment.getPaymentUuid());
 			assertPreviousPaymentRebindable(previousPaymentUuid);
 		} catch (BusinessException exception) {
-			// 거래 재조회 장애는 바인딩 거절이 아니므로 Session을 유지하고 동일 키 재시도를 허용한다.
-			if (exception.getErrorCode() != ErrorCode.PURCHASE_SERVICE_UNAVAILABLE) {
-				cleanupUnboundCheckout(payment);
-			}
+			// 인증·권한·통신 장애는 바인딩 거절이 아니므로 Session을 유지하고 동일 키 재시도를 허용한다.
+			cleanupUnboundCheckoutIfRejected(payment, exception.getErrorCode());
 			throw exception;
 		}
 
@@ -534,7 +532,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				return;
 			} catch (BusinessException exception) {
 				if (exception.getErrorCode() != ErrorCode.PURCHASE_SERVICE_UNAVAILABLE) {
-					cleanupUnboundCheckout(payment);
+					cleanupUnboundCheckoutIfRejected(payment, exception.getErrorCode());
 					throw exception;
 				}
 				lastUnavailable = exception;
@@ -544,7 +542,7 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 			}
 		}
 
-		if (confirmedBoundToCurrentPayment(command, payment.getPaymentUuid())) {
+		if (confirmedBoundToCurrentPayment(command, payment)) {
 			return;
 		}
 		// 재시도 이후에도 연결이 확인되지 않으면 거절로 보지 않고 Session을 유지한다.
@@ -553,13 +551,39 @@ public class CreatePaymentService implements CreatePaymentUseCase {
 				: lastUnavailable;
 	}
 
-	private boolean confirmedBoundToCurrentPayment(CreatePaymentCommand command, UUID paymentUuid) {
+	private boolean confirmedBoundToCurrentPayment(CreatePaymentCommand command, Payment payment) {
+		TradeSnapshot latest;
 		try {
-			TradeSnapshot latest = loadPayableTrade(command);
-			return paymentUuid.equals(latest.paymentUuid());
+			latest = loadPayableTrade(command);
 		} catch (BusinessException exception) {
-			throw new BusinessException(ErrorCode.PURCHASE_SERVICE_UNAVAILABLE);
+			cleanupUnboundCheckoutIfRejected(payment, exception.getErrorCode());
+			throw exception;
 		}
+
+		boolean boundToCurrentPayment = payment.getPaymentUuid().equals(latest.paymentUuid());
+		try {
+			assertPayableTrade(latest, command.buyerUuid());
+		} catch (BusinessException exception) {
+			cleanupUnboundCheckoutIfRejected(payment, exception.getErrorCode());
+			throw exception;
+		}
+		return boundToCurrentPayment;
+	}
+
+	/**
+	 * 인증·권한·통신 장애는 거래 거절이 아니므로 기존 Session을 유지한다.
+	 * 거래 없음·결제 불가·배송지 누락처럼 결제 불가가 확정된 경우에만 정리한다.
+	 */
+	private void cleanupUnboundCheckoutIfRejected(Payment payment, ErrorCode errorCode) {
+		if (isDefinitiveCheckoutRejection(errorCode)) {
+			cleanupUnboundCheckout(payment);
+		}
+	}
+
+	private static boolean isDefinitiveCheckoutRejection(ErrorCode errorCode) {
+		return errorCode == ErrorCode.TRADE_NOT_PAYABLE
+				|| errorCode == ErrorCode.TRADE_NOT_FOUND
+				|| errorCode == ErrorCode.TRADE_BUYER_ADDRESS_REQUIRED;
 	}
 
 	private void assertPreviousPaymentRebindable(UUID previousPaymentUuid) {
