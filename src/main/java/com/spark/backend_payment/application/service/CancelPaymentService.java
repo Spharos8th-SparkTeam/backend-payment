@@ -261,9 +261,11 @@ public class CancelPaymentService implements CancelPaymentUseCase {
 			return toResult(latest);
 		}
 		if (latest.getStatus() == PaymentStatus.SUCCEEDED
-				|| latest.getStatus() == PaymentStatus.REFUNDED
-				|| latest.getStatus() == PaymentStatus.FAILED) {
+				|| latest.getStatus() == PaymentStatus.REFUNDED) {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
+		}
+		if (latest.getStatus() == PaymentStatus.FAILED) {
+			throw new BusinessException(ErrorCode.PAYMENT_NOT_COMPLETED);
 		}
 		throw concurrent;
 	}
@@ -279,6 +281,9 @@ public class CancelPaymentService implements CancelPaymentUseCase {
 	}
 
 	private static void assertCancelableStatus(PaymentStatus status) {
+		if (status == PaymentStatus.FAILED) {
+			throw new BusinessException(ErrorCode.PAYMENT_NOT_COMPLETED);
+		}
 		if (status != PaymentStatus.READY && status != PaymentStatus.PROCESSING) {
 			throw new BusinessException(ErrorCode.INVALID_PAYMENT_STATE);
 		}

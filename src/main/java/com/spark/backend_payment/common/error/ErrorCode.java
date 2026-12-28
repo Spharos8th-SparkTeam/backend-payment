@@ -36,6 +36,8 @@ public enum ErrorCode {
     TRADE_NOT_PAYABLE(409, 4903, "결제할 수 없는 거래 상태입니다."),
     CHECKOUT_SESSION_UNAVAILABLE(409, 4904, "결제 세션을 사용할 수 없습니다."),
     PAYMENT_RETRY_WITH_NEW_KEY(409, 4905, "종료된 결제입니다. 새로운 멱등 키로 다시 시도해 주세요."),
+    PAYMENT_NOT_COMPLETED(409, 4906, "결제가 완료되지 않아 취소할 수 없습니다."),
+    TRADE_BUYER_ADDRESS_REQUIRED(409, 4907, "결제 연결 전 구매자 배송지를 저장해야 합니다."),
 
     // HTTP 413 Content Too Large (4130~4139)
     PAYLOAD_TOO_LARGE(413, 4130, "업로드 용량 제한을 초과했습니다."),

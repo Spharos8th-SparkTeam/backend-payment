@@ -8,7 +8,9 @@ import com.spark.backend_payment.application.port.out.outbox.OutboxEventReposito
 import com.spark.backend_payment.config.PaymentEventProperties;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 
@@ -35,16 +37,24 @@ public class PublishOutboxEventsService implements PublishOutboxEventsUseCase {
 	@Override
 	public int publishAvailableEvents() {
 		int processed = 0;
-		while (processed < MAX_EVENTS_PER_RUN) {
+		int claimAttempts = 0;
+		Set<UUID> processedEventIds = new HashSet<>();
+		while (processed < MAX_EVENTS_PER_RUN && claimAttempts < MAX_EVENTS_PER_RUN) {
+			claimAttempts++;
 			Optional<ClaimedOutboxEvent> claimed = outboxEventRepositoryPort.claimNext(
 					claimedBy,
 					Instant.now(),
-					Duration.ofSeconds(paymentEventProperties.getLeaseSeconds()));
+					Duration.ofSeconds(paymentEventProperties.getLeaseSeconds()),
+					processedEventIds);
 			if (claimed.isEmpty()) {
 				break;
 			}
-			processed++;
 			ClaimedOutboxEvent event = claimed.get();
+			if (!processedEventIds.add(event.eventId())) {
+				// 선점 쿼리가 이미 처리한 이벤트를 제외하므로 정상 경로에서는 도달하지 않는다.
+				continue;
+			}
+			processed++;
 			if (!event.publishRequired()) {
 				continue;
 			}

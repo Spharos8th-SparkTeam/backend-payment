@@ -18,5 +18,6 @@ public interface TradeQueryPort {
 			BigDecimal deliveryFeeAmount,
 			String phase,
 			String paymentStatus,
-			LocalDateTime paidAt) {}
+			LocalDateTime paidAt,
+			UUID paymentUuid) {}
 }

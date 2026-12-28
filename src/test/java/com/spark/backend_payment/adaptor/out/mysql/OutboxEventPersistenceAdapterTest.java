@@ -11,7 +11,9 @@ import com.spark.backend_payment.domain.model.OutboxEvent;
 import com.spark.backend_payment.domain.model.OutboxEventStatus;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -384,6 +386,75 @@ class OutboxEventPersistenceAdapterTest {
 		assertThat(claimed.getClaimedUntil()).isEqualTo(NOW.plus(LEASE));
 		assertThat(outboxEventPersistenceAdapter.claimNext("worker-b", NOW.plusSeconds(30), LEASE))
 				.isEmpty();
+	}
+
+	@Test
+	@DisplayName("같은 실행에서 이미 처리한 이벤트는 재시도 시각이 지나도 다시 선점하지 않는다")
+	void doesNotReclaimAlreadyProcessedEventInSameRun() {
+		OutboxEvent first = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		OutboxEvent second = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(first);
+		outboxEventPersistenceAdapter.insert(second);
+
+		ClaimedOutboxEvent claimedFirst =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE).orElseThrow();
+		assertThat(claimedFirst.eventId()).isEqualTo(first.getEventId());
+		assertThat(outboxEventPersistenceAdapter.markPublishFailed(
+						claimedFirst.eventId(), claimedFirst.claimToken(), NOW, "broker unavailable"))
+				.isTrue();
+
+		ClaimedOutboxEvent claimedSecond =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW.plusSeconds(1), LEASE).orElseThrow();
+		assertThat(claimedSecond.eventId()).isEqualTo(second.getEventId());
+		assertThat(outboxEventPersistenceAdapter.markPublished(
+						claimedSecond.eventId(), claimedSecond.claimToken(), NOW.plusSeconds(1)))
+				.isTrue();
+
+		Instant afterRetry = NOW.plusSeconds(3);
+		assertThat(outboxEventPersistenceAdapter.claimNext(
+						"worker-a", afterRetry, LEASE, Set.of(first.getEventId())))
+				.isEmpty();
+
+		OutboxEventEntity storedFirst =
+				outboxEventJpaRepository.findByEventId(first.getEventId().toString()).orElseThrow();
+		assertThat(storedFirst.getStatus()).isEqualTo(OutboxEventStatus.PENDING);
+		assertThat(storedFirst.getRetryCount()).isEqualTo(1);
+		assertThat(storedFirst.getClaimToken()).isNull();
+		assertThat(storedFirst.getClaimedBy()).isNull();
+		assertThat(storedFirst.getClaimedUntil()).isNull();
+		assertThat(storedFirst.getNextRetryAt()).isEqualTo(NOW.plusSeconds(2));
+
+		ClaimedOutboxEvent retried = outboxEventPersistenceAdapter
+				.claimNext("worker-b", afterRetry, LEASE)
+				.orElseThrow();
+		assertThat(retried.eventId()).isEqualTo(first.getEventId());
+		assertThat(retried.retryCount()).isEqualTo(1);
+		assertThat(retried.publishRequired()).isTrue();
+	}
+
+	@Test
+	@DisplayName("같은 실행에서 제외된 이벤트가 있어도 다른 거래 이벤트는 선점한다")
+	void claimsOtherTradeEventWhenProcessedEventIsExcluded() {
+		OutboxEvent first = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		OutboxEvent second = pending(UUID.randomUUID(), UUID.randomUUID(), "PAYMENT_SUCCEEDED");
+		outboxEventPersistenceAdapter.insert(first);
+		outboxEventPersistenceAdapter.insert(second);
+
+		ClaimedOutboxEvent claimedFirst =
+				outboxEventPersistenceAdapter.claimNext("worker-a", NOW, LEASE, List.of()).orElseThrow();
+		outboxEventPersistenceAdapter.markPublishFailed(
+				claimedFirst.eventId(), claimedFirst.claimToken(), NOW, "broker unavailable");
+
+		ClaimedOutboxEvent claimedOther = outboxEventPersistenceAdapter
+				.claimNext("worker-a", NOW.plusSeconds(3), LEASE, Set.of(first.getEventId()))
+				.orElseThrow();
+		assertThat(claimedOther.eventId()).isEqualTo(second.getEventId());
+
+		OutboxEventEntity storedFirst =
+				outboxEventJpaRepository.findByEventId(first.getEventId().toString()).orElseThrow();
+		assertThat(storedFirst.getStatus()).isEqualTo(OutboxEventStatus.PENDING);
+		assertThat(storedFirst.getRetryCount()).isEqualTo(1);
+		assertThat(storedFirst.getClaimToken()).isNull();
 	}
 
 	@Test

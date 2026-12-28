@@ -455,8 +455,8 @@ class CancelPaymentServiceTest {
 	}
 
 	@ParameterizedTest
-	@EnumSource(value = PaymentStatus.class, names = {"SUCCEEDED", "FAILED", "REFUNDED"})
-	@DisplayName("SUCCEEDED/FAILED/REFUNDED는 취소를 거절한다")
+	@EnumSource(value = PaymentStatus.class, names = {"SUCCEEDED", "REFUNDED"})
+	@DisplayName("SUCCEEDED/REFUNDED는 결제 완료로 취소를 거절한다")
 	void rejectsTerminalNonCanceledStatuses(PaymentStatus status) {
 		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
 				.thenReturn(Optional.of(paymentIn(status)));
@@ -465,6 +465,21 @@ class CancelPaymentServiceTest {
 				.isInstanceOf(BusinessException.class)
 				.extracting(ex -> ((BusinessException) ex).getErrorCode())
 				.isEqualTo(ErrorCode.INVALID_PAYMENT_STATE);
+
+		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
+		verify(paymentRepositoryPort, never()).update(any(), any());
+	}
+
+	@Test
+	@DisplayName("FAILED 취소는 결제 완료와 다른 오류로 거절한다")
+	void rejectsFailedCancelAsNotCompleted() {
+		when(paymentRepositoryPort.findByPaymentUuid(PAYMENT_UUID))
+				.thenReturn(Optional.of(paymentIn(PaymentStatus.FAILED)));
+
+		assertThatThrownBy(() -> service.cancelPayment(PAYMENT_UUID, BUYER))
+				.isInstanceOf(BusinessException.class)
+				.extracting(ex -> ((BusinessException) ex).getErrorCode())
+				.isEqualTo(ErrorCode.PAYMENT_NOT_COMPLETED);
 
 		verify(stripeCheckoutPort, never()).retrieveCheckoutSession(any());
 		verify(paymentRepositoryPort, never()).update(any(), any());

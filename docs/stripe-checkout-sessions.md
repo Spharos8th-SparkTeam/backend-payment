@@ -28,7 +28,20 @@ Issue: [#15](https://github.com/Spharos8th-SparkTeam/backend-payment/issues/15)
 7. TX1: Payment READY 저장
 8. TX 밖: Stripe Checkout Session 생성
 9. TX2: `attachCheckoutSession` → PROCESSING + 이력
-10. 신규 201 / 멱등 재사용 200 + `checkoutUrl`
+10. 구매 서비스 `POST /api/v1/internal/orders/{tradeId}/payment-bound`로 `paymentUuid`를 연결한다. 성공 전에 `checkoutUrl`을 반환하지 않는다.
+11. 신규 201 / 멱등 재사용 200 + `checkoutUrl`
+
+### Payment Bound
+
+- 요청 Header는 `X-Member-UUID`, `X-Internal-Token`이다. 전달 토큰은 결제 요청에서 검증한 토큰이며 `exp`가 있어야 한다.
+- 거래에 연결된 `paymentUuid`가 없거나 현재 결제 UUID와 같으면 `previousPaymentUuid`를 보내지 않는다. 같은 UUID 재연결은 멱등이다.
+- 거래에 다른 `paymentUuid`가 있으면 그 값을 `previousPaymentUuid`로 보낸다. 이전 결제가 로컬에 있으면 `FAILED` 또는 `CANCELED`일 때만 새 UUID 연결을 허용한다.
+- Bound가 거절되면 Checkout Session을 expire하고 결제를 `CANCELED`로 정리한 뒤 URL을 반환하지 않는다.
+- Bound 타임아웃·응답 유실은 같은 `paymentUuid`로 최대 3회 재시도한다. 재시도 후에도 거래의 `paymentUuid`가 현재 결제와 같으면 연결된 것으로 보고 URL을 반환한다.
+- 만료가 확정되지 않으면 결제를 임의로 취소하지 않고 URL만 반환하지 않는다. 같은 멱등 키 재시도로 Bound를 다시 시도한다.
+- 거래 `paymentStatus`가 `PENDING`, `FAILED`, `CANCELED`이고 phase가 `AWAITING_PAYMENT`, `paidAt`이 없으면 결제할 수 있다. `FAILED`·`CANCELED` 이후 재결제가 가능하다.
+- `REFUNDED` 이후 같은 거래의 재결제는 허용하지 않는다. 환불된 거래는 취소 절차를 따르고, 다시 구매하려면 새 거래를 만든다.
+- Stripe Session `expired`는 기존처럼 결제 상태 `CANCELED`로 매핑한다. 별도 `EXPIRED` 상태는 두지 않는다. 결제 상세의 `FAILED`, `CANCELED`는 구매 서비스 재결제 판단과 맞다.
 
 Success/Cancel URL 도달만으로 성공·취소를 확정하지 않는다. 웹훅 전 내부 상태는 PROCESSING일 수 있다.
 

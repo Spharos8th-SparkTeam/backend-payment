@@ -48,6 +48,7 @@ public class PurchaseTradeQueryAdapter implements TradeQueryPort {
 				response.deliveryFeeAmount(),
 				response.phase(),
 				response.paymentStatus(),
-				response.paidAt());
+				response.paidAt(),
+				response.paymentUuid());
 	}
 }
